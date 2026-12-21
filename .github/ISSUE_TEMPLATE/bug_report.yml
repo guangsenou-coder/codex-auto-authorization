@@ -1,0 +1,39 @@
+name: 错误报告 / Bug report
+description: 使用脱敏资料报告启动、导入、授权流程或导出问题
+body:
+  - type: markdown
+    attributes:
+      value: 请勿提交真实账号、密码、2FA、收码链接、Token、Cookie、数据库或未打码截图。先用合成资料复现。
+  - type: input
+    id: version
+    attributes:
+      label: 程序版本 / Version
+      placeholder: 3.6.1-share-import-fix
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题位置
+      options:
+        - 启动与旧版本占用
+        - 格式导入与预览
+        - 自动并发和重试
+        - 官方登录与验证状态
+        - ChatGPT网页版检查与继续窗口
+        - 结果导出与自动下载
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤、预期与实际结果
+      description: 只用example.invalid邮箱及无效占位资料，描述有限错误码；不要粘贴真实凭据。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      placeholder: Windows版本 / Chrome或Edge版本 / 便携或源码运行

@@ -1,0 +1,7 @@
+{
+  "service": "codex-batch-authorizer",
+  "version": "3.6.1-share-import-fix",
+  "required_capabilities": [
+    "four_field_import_v1"
+  ]
+}

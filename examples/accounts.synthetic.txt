@@ -1,0 +1,5 @@
+# Synthetic examples only. These are NOT working accounts or mailbox credentials.
+# Two, three and four fields, one account per line. Password whitespace is preserved.
+two@example.invalid----EXAMPLE_ONLY_NOT_A_PASSWORD
+three@example.invalid----EXAMPLE_ONLY_NOT_A_PASSWORD----JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP
+four@example.invalid----EXAMPLE_ONLY_NOT_A_PASSWORD----JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP----https\://hub.norelvia.com/mailcode/c/SYNTHETIC_NOT_A_REAL_MAILBOX_TOKEN_0123456789

@@ -1,0 +1,271 @@
+{
+  "inventory_scope": "Bundled Windows portable runtime; local version and metadata inspection",
+  "versions": {
+    "python": "3.11.9 AMD64",
+    "openssl": "3.0.13",
+    "sqlite": "3.45.1",
+    "node": "v26.14.0",
+    "playwright_python_metadata": "1.65.3",
+    "playwright_core_package": "1.65.2",
+    "microsoft_vcruntime_file_version": "14.38.33126.1",
+    "setuptools_distutils_hack_fragment": "65.5.0"
+  },
+  "python_distributions": [
+    {
+      "name": "blinker",
+      "version": "1.9.0",
+      "runtime_metadata": "Lib/site-packages/blinker-1.9.0.dist-info/METADATA",
+      "license_files": [
+        "third_party/blinker-1.9.0.dist-info__LICENSE.txt"
+      ]
+    },
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "runtime_metadata": "Lib/site-packages/certifi-2026.11.20.dist-info/METADATA",
+      "license_files": [
+        "third_party/certifi-2026.11.20.dist-info__licenses__LICENSE"
+      ]
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.3",
+      "runtime_metadata": "Lib/site-packages/charset_normalizer-3.5.3.dist-info/METADATA",
+      "license_files": [
+        "third_party/charset_normalizer-3.5.3.dist-info__licenses__LICENSE"
+      ]
+    },
+    {
+      "name": "click",
+      "version": "8.5.1",
+      "runtime_metadata": "Lib/site-packages/click-8.5.1.dist-info/METADATA",
+      "license_files": [
+        "third_party/click-8.5.1.dist-info__licenses__LICENSE.txt"
+      ]
+    },
+    {
+      "name": "Flask",
+      "version": "3.1.3",
+      "runtime_metadata": "Lib/site-packages/flask-3.1.3.dist-info/METADATA",
+      "license_files": [
+        "third_party/flask-3.1.3.dist-info__licenses__LICENSE.txt"
+      ]
+    },
+    {
+      "name": "greenlet",
+      "version": "3.5.6",
+      "runtime_metadata": "Lib/site-packages/greenlet-3.5.6.dist-info/METADATA",
+      "license_files": [
+        "third_party/greenlet-3.5.6.dist-info__licenses__LICENSE",
+        "third_party/greenlet-3.5.6.dist-info__licenses__LICENSE.PSF"
+      ]
+    },
+    {
+      "name": "idna",
+      "version": "3.22",
+      "runtime_metadata": "Lib/site-packages/idna-3.22.dist-info/METADATA",
+      "license_files": [
+        "third_party/idna-3.22.dist-info__licenses__LICENSE.md"
+      ]
+    },
+    {
+      "name": "itsdangerous",
+      "version": "2.2.0",
+      "runtime_metadata": "Lib/site-packages/itsdangerous-2.2.0.dist-info/METADATA",
+      "license_files": [
+        "third_party/itsdangerous-2.2.0.dist-info__LICENSE.txt"
+      ]
+    },
+    {
+      "name": "Jinja2",
+      "version": "3.1.6",
+      "runtime_metadata": "Lib/site-packages/jinja2-3.1.6.dist-info/METADATA",
+      "license_files": [
+        "third_party/jinja2-3.1.6.dist-info__licenses__LICENSE.txt"
+      ]
+    },
+    {
+      "name": "MarkupSafe",
+      "version": "3.0.4",
+      "runtime_metadata": "Lib/site-packages/markupsafe-3.0.4.dist-info/METADATA",
+      "license_files": [
+        "third_party/markupsafe-3.0.4.dist-info__licenses__LICENSE.txt"
+      ]
+    },
+    {
+      "name": "playwright",
+      "version": "1.65.3",
+      "runtime_metadata": "Lib/site-packages/playwright-1.65.3.dist-info/METADATA",
+      "license_files": [
+        "third_party/playwright-1.65.3.dist-info__licenses__LICENSE"
+      ]
+    },
+    {
+      "name": "PyOTP",
+      "version": "2.12.5",
+      "runtime_metadata": "Lib/site-packages/pyotp-2.12.5.dist-info/METADATA",
+      "license_files": [
+        "third_party/pyotp-2.12.5.dist-info__licenses__LICENSE"
+      ]
+    },
+    {
+      "name": "requests",
+      "version": "2.34.2",
+      "runtime_metadata": "Lib/site-packages/requests-2.34.2.dist-info/METADATA",
+      "license_files": [
+        "third_party/requests-2.34.2.dist-info__licenses__LICENSE",
+        "third_party/requests-2.34.2.dist-info__licenses__NOTICE"
+      ]
+    },
+    {
+      "name": "urllib3",
+      "version": "2.8.1",
+      "runtime_metadata": "Lib/site-packages/urllib3-2.8.1.dist-info/METADATA",
+      "license_files": [
+        "third_party/urllib3-2.8.1.dist-info__licenses__LICENSE.txt"
+      ]
+    },
+    {
+      "name": "Werkzeug",
+      "version": "3.1.9",
+      "runtime_metadata": "Lib/site-packages/werkzeug-3.1.9.dist-info/METADATA",
+      "license_files": [
+        "third_party/werkzeug-3.1.9.dist-info__licenses__LICENSE.txt"
+      ]
+    }
+  ],
+  "notice_provenance": [
+    {
+      "file": "third_party/cpython-3.11.9-LICENSE.txt",
+      "source": "Bundled runtime: LICENSE.txt",
+      "sha256": "e502c6b880ff58d614901495a9009c136539cd0b1e2a2abb8fc00b934c203419"
+    },
+    {
+      "file": "third_party/node-v26.14.0-LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/playwright/driver/LICENSE",
+      "sha256": "cbc91dba25c546898544155e1c0fce897f00e3f1df0afc795b8da891d38f92d9"
+    },
+    {
+      "file": "third_party/playwright-core-1.65.2-LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/playwright/driver/package/LICENSE",
+      "sha256": "45873d00a0dd243596deb4aa23b2493b3d1f0671921bf2538ea431d7380220eb"
+    },
+    {
+      "file": "third_party/playwright-core-1.65.2-NOTICE.txt",
+      "source": "Bundled runtime: Lib/site-packages/playwright/driver/package/NOTICE",
+      "sha256": "6d602191187b35b9b01d2cffa01c8469c2c8d9de8a96f1bf868e0f264f51c81d"
+    },
+    {
+      "file": "third_party/playwright-core-1.65.2-ThirdPartyNotices.txt",
+      "source": "Bundled runtime: Lib/site-packages/playwright/driver/package/ThirdPartyNotices.txt",
+      "sha256": "a549d329bad8806fe279f0ecae0fc0270dec7e7c2dc8ec10f90e394f7c32b144"
+    },
+    {
+      "file": "third_party/blinker-1.9.0.dist-info__LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/blinker-1.9.0.dist-info/LICENSE.txt",
+      "sha256": "9eb73a1f38597a4aa17025d2ae1be3839624c795e985d4f0e9769ce29faca467"
+    },
+    {
+      "file": "third_party/certifi-2026.11.20.dist-info__licenses__LICENSE",
+      "source": "Bundled runtime: Lib/site-packages/certifi-2026.11.20.dist-info/licenses/LICENSE",
+      "sha256": "e93716da6b9c0d5a4a1df60fe695b370f0695603d21f6f83f053e42cfc10caf7"
+    },
+    {
+      "file": "third_party/charset_normalizer-3.5.3.dist-info__licenses__LICENSE",
+      "source": "Bundled runtime: Lib/site-packages/charset_normalizer-3.5.3.dist-info/licenses/LICENSE",
+      "sha256": "18577485d3704f1a479ded8e573c0976cfed315fd2fd17983fa988da4c2f70d1"
+    },
+    {
+      "file": "third_party/click-8.5.1.dist-info__licenses__LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/click-8.5.1.dist-info/licenses/LICENSE.txt",
+      "sha256": "9a8ad106a394e853bfe21f42f4e72d592819a22805d991b5f3275029292b658d"
+    },
+    {
+      "file": "third_party/flask-3.1.3.dist-info__licenses__LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/flask-3.1.3.dist-info/licenses/LICENSE.txt",
+      "sha256": "489a8e1108509ed98a37bb983e11e0f7e1d31f0bd8f99a79c8448e7ff37d07ea"
+    },
+    {
+      "file": "third_party/greenlet-3.5.6.dist-info__licenses__LICENSE",
+      "source": "Bundled runtime: Lib/site-packages/greenlet-3.5.6.dist-info/licenses/LICENSE",
+      "sha256": "ab977b654605670319509481ece49198f405a129372ac38c96f51cd96c2f452e"
+    },
+    {
+      "file": "third_party/greenlet-3.5.6.dist-info__licenses__LICENSE.PSF",
+      "source": "Bundled runtime: Lib/site-packages/greenlet-3.5.6.dist-info/licenses/LICENSE.PSF",
+      "sha256": "69efa689cc7aec7736236d3039c1d665e4b0c734a5bfea5abf633023abb2fff4"
+    },
+    {
+      "file": "third_party/idna-3.22.dist-info__licenses__LICENSE.md",
+      "source": "Bundled runtime: Lib/site-packages/idna-3.22.dist-info/licenses/LICENSE.md",
+      "sha256": "1a9a4f0e3d479a27240ddd59a9137a66ab4a0f9dfdc8ca6188cc0bfd85187f04"
+    },
+    {
+      "file": "third_party/itsdangerous-2.2.0.dist-info__LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/itsdangerous-2.2.0.dist-info/LICENSE.txt",
+      "sha256": "63af09891b6be8ad1a4252ed43af0f4efba7fc948e228367bed7f3c5ae0b09d7"
+    },
+    {
+      "file": "third_party/jinja2-3.1.6.dist-info__licenses__LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/jinja2-3.1.6.dist-info/licenses/LICENSE.txt",
+      "sha256": "3b49dcee4105eb37bac10faf1be260408fe85d252b8e9df2e0979fc1e094437b"
+    },
+    {
+      "file": "third_party/markupsafe-3.0.4.dist-info__licenses__LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/markupsafe-3.0.4.dist-info/licenses/LICENSE.txt",
+      "sha256": "4631ec0db5fd90a547e336817264c6798214338146f8ac94b4a57f96ee8c9ec4"
+    },
+    {
+      "file": "third_party/playwright-1.65.3.dist-info__licenses__LICENSE",
+      "source": "Bundled runtime: Lib/site-packages/playwright-1.65.3.dist-info/licenses/LICENSE",
+      "sha256": "7fab1461b41970ff376f1c9303a637076bfaaeb71cd12dd3a1c44aaf59a1a2b9"
+    },
+    {
+      "file": "third_party/pyotp-2.12.5.dist-info__licenses__LICENSE",
+      "source": "Bundled runtime: Lib/site-packages/pyotp-2.12.5.dist-info/licenses/LICENSE",
+      "sha256": "be5964e73ece3de8302aba92ab0a6a258fc0f2e2c03c23ee481fdf6685f7de8c"
+    },
+    {
+      "file": "third_party/requests-2.34.2.dist-info__licenses__LICENSE",
+      "source": "Bundled runtime: Lib/site-packages/requests-2.34.2.dist-info/licenses/LICENSE",
+      "sha256": "09e8a9bcec8067104652c168685ab0931e7868f9c8284b66f5ae6edae5f1130b"
+    },
+    {
+      "file": "third_party/requests-2.34.2.dist-info__licenses__NOTICE",
+      "source": "Bundled runtime: Lib/site-packages/requests-2.34.2.dist-info/licenses/NOTICE",
+      "sha256": "f5110972dedad2b4e9d314518daf3b7d72d6e02e499acd802181de6f74571dcc"
+    },
+    {
+      "file": "third_party/urllib3-2.8.1.dist-info__licenses__LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/urllib3-2.8.1.dist-info/licenses/LICENSE.txt",
+      "sha256": "130e3a64d5fdd5d096a752694634a7d9df284469de86e5732100268041e3d686"
+    },
+    {
+      "file": "third_party/werkzeug-3.1.9.dist-info__licenses__LICENSE.txt",
+      "source": "Bundled runtime: Lib/site-packages/werkzeug-3.1.9.dist-info/licenses/LICENSE.txt",
+      "sha256": "3b49dcee4105eb37bac10faf1be260408fe85d252b8e9df2e0979fc1e094437b"
+    },
+    {
+      "file": "third_party/openssl-3.0.13-LICENSE.txt",
+      "source": "https://raw.githubusercontent.com/openssl/openssl/openssl-3.0.13/LICENSE.txt",
+      "sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+    },
+    {
+      "file": "third_party/libffi-3.4.4-LICENSE.txt",
+      "source": "https://raw.githubusercontent.com/libffi/libffi/v3.4.4/LICENSE",
+      "sha256": "2c9c2acb9743e6b007b91350475308aee44691d96aa20eacef8e199988c8c388"
+    },
+    {
+      "file": "third_party/setuptools-65.5.0-LICENSE.txt",
+      "source": "https://raw.githubusercontent.com/pypa/setuptools/v65.5.0/LICENSE",
+      "sha256": "db3f0246b1f9278f15845b99fec478b8b506eb76487993722f8c6e254285faf8"
+    },
+    {
+      "file": "third_party/microsoft-visual-cpp-runtime-2015-2022-LICENSE.txt",
+      "source": "https://visualstudio.microsoft.com/wp-content/uploads/2026/07/Visual-C-Runtime-2015-2022-License-1-2-1.docx",
+      "source_sha256": "f1e3d56ceb2ad68aae0711b910375009e651ac5530fa0760f0dea6e81e54fae1",
+      "transformation": "Visible word/document.xml paragraph text extracted to UTF-8; paragraph whitespace normalized",
+      "sha256": "21af462760462b3b459982f4dcc121893f236909397ec17f6110be34d0747eef"
+    }
+  ]
+}

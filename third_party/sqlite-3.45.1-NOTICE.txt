@@ -1,0 +1,8 @@
+SQLite 3.45.1
+
+SQLite deliverable code and documentation are dedicated to the public domain by their authors.
+For the full current official explanation and jurisdiction considerations, see:
+https://www.sqlite.org/copyright.html
+
+This is an attribution summary, not a replacement license or warranty of title.
+The version was read from the bundled runtime sqlite3.sqlite_version.

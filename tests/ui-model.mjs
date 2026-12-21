@@ -1,0 +1,15 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+const context={window:{}};vm.runInNewContext(fs.readFileSync(new URL('../static/workspace-model.js',import.meta.url),'utf8'),context);const m=context.window.WorkspaceModel;
+const success=(plan,extra={})=>({status:'success',plan_type:plan,...extra});
+assert.equal(m.plan(success('self_serve_business_prolite',{plan_label:'Business ProLite'})),'Business ProLite');
+assert.notEqual(m.plan(success('self_serve_business_prolite')),m.plan(success('pro')),'workspace ProLite must not be personal Pro');
+assert(m.matches(success('self_serve_business_prolite',{plan_label:'Business ProLite',plan_group:'Business'}),'plan_business'));
+assert(!m.matches(success('self_serve_business_prolite',{plan_label:'Business ProLite',plan_group:'Business'}),'plan_pro'));
+assert(m.exportable(success('plus',{is_plus:true})));assert(m.exportable(success('team',{is_team:true})));assert(!m.exportable(success('free',{exportable:false})));assert(!m.exportable(success('plus',{is_plus:true,exportable:false})));
+for(const code of ['account_deactivated','totp_rejected','invalid_totp','invalid_password','email_otp_required','sms_otp_required','captcha_required','browser_verification_required','sso_required','identity_mismatch','oauth_denied'])assert(!m.recoverable({status:'failed',error_code:code}),code+' must not enter normal batch');
+for(const code of ['page_unrecognized','navigation_failed','timeout','network_error'])assert(m.recoverable({status:'failed',error_code:code}));
+for(const status of ['success','running'])assert(!m.recoverable({status,error_code:'timeout'}));assert(m.recoverable({status:'pending'}));assert(m.recoverable({status:'cancelled'}));
+assert.equal(m.remedy({status:'needs_manual',error_code:'email_otp_required'}).kind,'verify');assert.equal(m.remedy({status:'failed',error_code:'totp_rejected'}).kind,'edit');assert.equal(m.remedy({status:'failed',error_code:'account_deactivated'}).kind,'detail');assert.equal(m.remedy(success('plus',{is_plus:true})).kind,'export');assert.match(m.remedy(success('free')).text,/排除|不会混入/);assert(m.matches(success('team',{is_team:true}),'exportable'));assert(m.matches({status:'failed',error_code:'totp_rejected'},'issues'));
+console.log('PASS: conservative job classification; actionable per-account remedies; Plus/Team eligibility; FREE copy; no bulk retry of explicit verification/data failures; no success reruns');

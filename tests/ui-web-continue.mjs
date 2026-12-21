@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {createHarness} from './ui-fixture.mjs';
+const html=fs.readFileSync(new URL('../templates/index.html',import.meta.url),'utf8');
+const main=html.match(/<div id="main-processing-actions"[\s\S]*?<\/div>/)?.[0]||'';
+assert.equal((main.match(/<button\b/g)||[]).length,2,'continuation must not add a third bulk action');
+const h=createHarness([
+{id:'plus',email:'plus@example.test',status:'success',plan_type:'plus',is_plus:true,exportable:true,has_mail_code:true,has_totp:true},
+{id:'email',email:'email@example.test',status:'needs_manual',error_code:'email_otp_required'},
+{id:'timeout',email:'timeout@example.test',status:'cancelled',error_code:'cancelled'},
+]);
+const {state,els,calls,flush,rowNode,context}=h;
+await flush();
+assert(calls.every(c=>!c.options.method),'startup stays read-only');
+state.web_checks={plus:{status:'browser_verification_required',identity_verified:false,message:'网页需要官网验证',stage:'browser_verification_required'},email:{status:'email_otp_required',identity_verified:false},timeout:{status:'timeout',identity_verified:false}};
+els['refresh-btn'].click();await flush();
+const action=(id,text)=>rowNode(id).children[5].children[0].children.find(n=>n.textContent===text);
+assert.equal(rowNode('plus').children[2].children[0].textContent,'可导出','Codex export outcome is not relabeled as website failure');
+assert.match(rowNode('plus').children[2].children[0].title,/Codex 已授权/);
+assert.match(rowNode('plus').children[4].children[0].textContent,/Codex 已完成、Plus 可导出/);
+assert.match(rowNode('plus').children[4].children[0].textContent,/网页版尚未登录/);
+for(const id of ['plus','email','timeout'])assert(action(id,'继续网页登录'),`continuation for ${id}`);
+const original=context.fetch;
+context.fetch=async(path,options={})=>{if(path==='/api/web/open'){const {id}=JSON.parse(options.body);state.web_checks[id].window_open=true;state.web_queue={running:true,mode:'visible',workers:1,task_total:1,task_finished:0,active_count:1,waiting_count:0,task_ids:[id],active_ids:[id]};}return original(path,options);};
+const savedOAuth=JSON.stringify(state.accounts);
+action('plus','继续网页登录').click();await flush();
+let opens=calls.filter(c=>c.path==='/api/web/open');
+assert.equal(opens.length,1);assert.deepEqual(JSON.parse(opens[0].options.body),{id:'plus'});
+assert.equal(opens[0].options.headers['X-CSRF-Token'],'SYNTHETIC_CSRF');
+assert(!calls.some(c=>c.path==='/api/run'),'continuation is not Codex OAuth');
+assert(!calls.some(c=>c.path==='/api/web/run'),'continuation is not background diagnostic restart');
+assert(!calls.some(c=>c.path==='/api/stop'||c.path==='/api/web/stop'),'never stop another queue implicitly');
+assert.equal(JSON.stringify(state.accounts),savedOAuth,'OAuth success and export metadata unchanged');
+assert.equal(els['queue-state'].textContent,'等待官网验证');
+assert.match(els['hero-title'].textContent,/官方网页登录窗口已打开/);
+assert.equal(els['download-btn'].disabled,false,'already-successful Codex export remains usable');
+assert(action('plus','查看登录窗口'));assert.equal(action('plus','查看登录窗口').disabled,false,'same open window can be brought forward during visible session');
+assert.equal(action('email','继续网页登录').disabled,true,'unrelated active session blocks a new account');
+action('plus','查看登录窗口').click();await flush();
+opens=calls.filter(c=>c.path==='/api/web/open');assert.equal(opens.length,2);assert.deepEqual(JSON.parse(opens[1].options.body),{id:'plus'},'same endpoint requests existing window reuse');
+rowNode('plus').children[1].children[0].click();await flush();
+assert.equal(els['detail-web-open'].textContent,'查看登录窗口');assert.equal(els['detail-web-open'].disabled,false);
+els['detail-web-open'].click();await flush();assert.equal(calls.filter(c=>c.path==='/api/web/open').length,3);
+state.web_checks.plus={status:'login_success',identity_verified:true,checked_email:'plus@example.test',plan_type:'plus',window_open:true};
+els['refresh-btn'].click();await flush();
+assert.match(rowNode('plus').children[2].children[1].textContent,/网页版：可登录 · Plus/);
+assert.match(els['detail-web-message'].textContent,/网页版身份已确认/);
+state.web_checks.plus={status:'login_success',identity_verified:false,checked_email:'plus@example.test',plan_type:'plus',window_open:true};
+els['refresh-btn'].click();await flush();
+assert(!rowNode('plus').children[2].children[1].textContent.includes('可登录'),'retained window is not proof of successful identity');
+console.log('PASS:website continuation is actionable, calls only explicit web/open, reuses visible windows, keeps Codex/export independent, blocks unrelated queue without stopping, no fake success or extra bulk buttons');
