@@ -96,7 +96,9 @@ class LiveDOMTests(unittest.TestCase):
             flow._wait_for_callback(self.page, self.browser, flow.PendingCallback(), self.account,
                                     report, self.cancel, time.monotonic() + 5,
                                     manual_wait=True, idle_seconds=.2)
-        self.assertEqual(cm.exception.code, 'cancelled')
+        self.assertEqual(cm.exception.code, 'email_otp_required')
+        self.assertTrue(self.cancel.is_set())
+        self.assertFalse(self.page.is_closed())
         self.assertIn('needs_manual', statuses)
 
     def test_visible_verification_gate_preserved_for_human(self):
@@ -114,7 +116,8 @@ class LiveDOMTests(unittest.TestCase):
             flow._wait_for_callback(self.page, self.browser, flow.PendingCallback(), self.account,
                                     report, self.cancel, time.monotonic()+5,
                                     manual_wait=True, idle_seconds=.2)
-        self.assertEqual(cm.exception.code, 'cancelled')
+        self.assertEqual(cm.exception.code, 'browser_verification_required')
+        self.assertTrue(self.cancel.is_set())
         self.assertIn('needs_manual', statuses)
         self.assertFalse(self.page.is_closed())
 

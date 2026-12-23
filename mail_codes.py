@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
+import socket
 import json
 import math
 import re
@@ -19,6 +21,9 @@ import requests
 
 
 MAIL_HOST = 'hub.norelvia.com'
+ICMAIL_HOST = 'icmail.jipwo.com'
+_ICMAIL_QUERY = re.compile(r'token=icm_[A-Za-z0-9_-]{16,256}')
+_MAILBOX_ID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 MAX_RESPONSE_BYTES = 512 * 1024
 MAX_POLL_SECONDS = 45
 _PATH = re.compile(r'/mailcode/c/[A-Za-z0-9_-]{16,256}')
@@ -28,11 +33,10 @@ _WAITING = frozenset(('waiting', 'pending', 'no_code', 'not_found', 'empty'))
 
 
 def normalize_mail_code_url(value):
-    """Validate only the user-supplied provider's HTTPS per-account link.
+    """Preserve each imported public HTTPS link instead of fixing one provider.
 
-    An escaped ``https\\://`` from some export formats is normalized locally;
-    arbitrary hosts, redirects, credentials, query strings and fragments are
-    deliberately not supported. Error text never contains the supplied URL.
+    Syntax validation is offline. Actual destinations are additionally checked
+    before a real fetch; private/local IP endpoints and redirects are refused.
     """
     if value is None or value == '':
         return ''
@@ -44,14 +48,71 @@ def normalize_mail_code_url(value):
     value = re.sub(r'^https\\://', 'https://', value, flags=re.I)
     try:
         parts = urlsplit(value)
-        if (parts.scheme.lower() != 'https' or parts.hostname != MAIL_HOST
+        host = (parts.hostname or '').encode('idna').decode('ascii').lower()
+        if (len(value) > 4096 or parts.scheme.lower() != 'https'
                 or parts.port not in (None, 443) or parts.username or parts.password
-                or parts.query or parts.fragment or not _PATH.fullmatch(parts.path)
-                or any(ch.isspace() or ord(ch) < 32 for ch in value)):
+                or parts.fragment or not host or len(host) > 253
+                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+                or host.endswith(('.localhost', '.local', '.internal', '.test', '.invalid'))
+                or '.' not in host or host.endswith('.') or host.split('.')[-1].isdigit()
+                or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                           for label in host.split('.'))):
             raise ValueError()
-    except (ValueError, TypeError):
-        raise ValueError('邮箱收码链接应为受支持服务的 HTTPS 专属收码链接') from None
-    return urlunsplit(('https', MAIL_HOST, parts.path, '', ''))
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise ValueError()
+    except (ValueError, TypeError, UnicodeError):
+        raise ValueError('收码链接应为公网 HTTPS 完整地址，不支持本机地址、非标准端口或网址中的账号密码') from None
+    return urlunsplit(('https', host, parts.path, parts.query, ''))
+
+
+def _public_destination(url):
+    """Reject localhost/private/link-local destinations before normal HTTPS I/O."""
+    try:
+        host = urlsplit(url).hostname
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        return bool(addresses) and all(ipaddress.ip_address(row[4][0]).is_global for row in addresses)
+    except (ValueError, OSError):
+        return False
+
+
+def _generic_payload(payload):
+    """Accept dedicated JSON OTP fields only; never guess digits from mail HTML."""
+    if isinstance(payload, str):
+        return {'code': payload.strip(), 'status': 'ready' if payload.strip() else 'waiting'}
+    if not isinstance(payload, dict):
+        return None
+    if payload.get('error') not in (None, '', False) or ('success' in payload and payload['success'] is not True):
+        return None
+    status = payload.get('status')
+    if status is not None and (not isinstance(status, str) or status.casefold() not in _READY | _WAITING):
+        return None
+    inner = payload.get('data')
+    selected = inner if isinstance(inner, dict) else payload
+    if selected is not payload:
+        if selected.get('error') not in (None, '', False) or ('success' in selected and selected['success'] is not True):
+            return None
+        inner_status = selected.get('status')
+        if inner_status is not None and (not isinstance(inner_status, str) or inner_status.casefold() not in _READY | _WAITING):
+            return None
+    keys = [key for key in ('code', 'verification_code', 'otp') if key in selected]
+    if not keys:
+        return None
+    codes = [selected[key] for key in keys]
+    if any(value != codes[0] for value in codes):
+        return None
+    result = dict(payload)
+    result.update(selected)
+    result['code'] = codes[0]
+    # A top-level waiting/error must never be overridden by nested ready data.
+    if isinstance(status, str) and status.casefold() in _WAITING:
+        result['status'] = status
+    elif 'status' not in result:
+        result['status'] = 'ready' if codes[0] else 'waiting'
+    return result
 
 
 def _timestamp(value):
@@ -124,6 +185,7 @@ class MailCodeSession:
         self._baseline_hashes = set()
         self._baseline_ids = set()
         self._baseline_received = None
+        self._mailbox_id = None
         self._used = False
         self._session = session
         self._owns_session = session is None
@@ -170,6 +232,10 @@ class MailCodeSession:
             return None
         response = None
         try:
+            # The injected transport used by offline tests owns resolution.
+            if self._owns_session and not _public_destination(self.url):
+                self.last_reason = 'provider_unavailable'
+                return None
             session = self._transport()
             session.cookies.clear()
             timeout = max(.1, min(4, remaining / 2))
@@ -184,7 +250,9 @@ class MailCodeSession:
                 self.last_reason = 'provider_unavailable'
                 return None
             content_type = response.headers.get('Content-Type', '').lower()
-            if 'application/json' not in content_type:
+            is_json = 'application/json' in content_type or '+json' in content_type
+            is_plain = content_type.split(';', 1)[0].strip() == 'text/plain'
+            if not (is_json or is_plain):
                 self.last_reason = 'invalid_response'
                 return None
             length = response.headers.get('Content-Length')
@@ -200,13 +268,44 @@ class MailCodeSession:
                     self.last_reason = 'invalid_response'
                     return None
                 chunks.append(chunk)
-            payload = json.loads(b''.join(chunks).decode('utf-8-sig'))
+            body = b''.join(chunks).decode('utf-8-sig')
+            payload = json.loads(body) if is_json else body.strip()
+            if isinstance(payload, dict) and (not _recipient_matches(payload, self.expected_email)
+                    or isinstance(payload.get('data'), dict) and not _recipient_matches(payload['data'], self.expected_email)):
+                self.last_reason = 'wrong_recipient'
+                return None
+            if urlsplit(self.url).hostname != MAIL_HOST:
+                payload = _generic_payload(payload)
             if not isinstance(payload, dict):
                 self.last_reason = 'invalid_response'
                 return None
             if not _recipient_matches(payload, self.expected_email):
                 self.last_reason = 'wrong_recipient'
                 return None
+            # icmail's observed contract is {code: "", mailbox_id: UUID} when
+            # empty, and a dedicated code field when available. mailbox_id is a
+            # stable mailbox identity, NOT a per-message id or a timestamp.
+            mailbox_id = None
+            if urlsplit(self.url).hostname == ICMAIL_HOST:
+                mailbox_id = payload.get('mailbox_id')
+                if ('code' not in payload or not isinstance(mailbox_id, str)
+                        or not _MAILBOX_ID.fullmatch(mailbox_id)):
+                    self.last_reason = 'invalid_response'
+                    return None
+                mailbox_id = mailbox_id.casefold()
+                if (payload.get('error') not in (None, '', False)
+                        or ('success' in payload and payload['success'] is not True)):
+                    self.last_reason = 'provider_error'
+                    return None
+                if self._mailbox_id is not None and mailbox_id != self._mailbox_id:
+                    self.last_reason = 'wrong_recipient'
+                    return None
+                # Synthesize only the local status, never freshness evidence.
+                # A code without a received_at time still needs prepare()'s
+                # successful baseline and must differ from the baseline code.
+                payload = dict(payload)
+                if 'status' not in payload:
+                    payload['status'] = 'ready' if payload['code'] else 'waiting'
             status = payload.get('status')
             if not isinstance(status, str) or status.casefold() not in _READY | _WAITING:
                 self.last_reason = 'provider_error'
@@ -222,6 +321,8 @@ class MailCodeSession:
             if status.casefold() in _WAITING and code:
                 self.last_reason = 'invalid_response'
                 return None
+            if mailbox_id is not None:
+                self._mailbox_id = mailbox_id
             identity = payload.get('message_id', payload.get('id'))
             identity = str(identity) if isinstance(identity, (str, int)) and not isinstance(identity, bool) else ''
             retry = payload.get('retry_after', 2)

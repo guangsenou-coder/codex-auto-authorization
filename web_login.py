@@ -521,6 +521,7 @@ def check_web_account(account, on_status, cancel_event, *, timeout_seconds=120,
     guard = browser = None
     mail_source = None
     result = None
+    last_manual = None
     last_stage = 'homepage'
     def progress(status, key=''):
         nonlocal last_stage
@@ -579,11 +580,11 @@ def check_web_account(account, on_status, cancel_event, *, timeout_seconds=120,
                     auth._raise_if_cancelled(cancel_event)
                     close_event = _get_control(controls, 'close_event')
                     if close_event is not None and close_event.is_set():
-                        result = _result('cancelled', email, last_stage=last_stage)
+                        result = _result(last_manual or 'cancelled', email, last_stage=last_stage)
                         break
                     guard = _process_controls(controls, guard, page)
                     if not browser.is_connected():
-                        result = _result('browser_failed', email)
+                        result = _result(last_manual or 'browser_failed', email, last_stage=last_stage)
                         break
                     # Official popup authentication is a normal login path.
                     # Never inspect/fill a third-party popup or lose the verified
@@ -596,7 +597,7 @@ def check_web_account(account, on_status, cancel_event, *, timeout_seconds=120,
                         else:
                             page = official[-1]
                     elif page.is_closed():
-                        result = _result('browser_failed', email)
+                        result = _result(last_manual or 'browser_failed', email, last_stage=last_stage)
                         break
                     route = ('auth' if auth.is_secret_origin(page.url) else 'web' if _trusted(page.url,'chatgpt.com') else 'other')
                     if last_route and route != last_route:
@@ -677,9 +678,13 @@ def check_web_account(account, on_status, cancel_event, *, timeout_seconds=120,
                     except Exception:
                         pass
     except auth.AuthorizationError as error:
-        result = _result('cancelled' if error.code == 'cancelled' else 'unrecognized', email)
+        if last_manual and error.code in ('cancelled', 'browser_closed', 'browser_failed', 'timeout'):
+            result = _result(last_manual, email, last_stage=last_stage)
+        else:
+            result = _result('cancelled' if error.code == 'cancelled' else 'unrecognized', email)
     except Exception:
-        result = _result('cancelled' if cancel_event.is_set() else 'browser_failed', email)
+        result = _result(last_manual or ('cancelled' if cancel_event.is_set() else 'browser_failed'),
+                         email, last_stage=last_stage)
     finally:
         if mail_source is not None:
             try:

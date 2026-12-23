@@ -56,6 +56,10 @@ def create_app(runtime_root=None, *, cipher=None, keys=None, authorizer=None, we
                 except Exception:
                     # Do not leak decrypt/parser errors or treat unknown data as paid.
                     pass
+            from verification_history import previous_verification
+            history = previous_verification(account, store)
+            if history:
+                account['verification_history'] = history
             account['plan_type'] = metadata['plan_type']
             account['plan_label'] = metadata.get('plan_label', '尚未获取套餐')
             account['plan_raw'] = metadata.get('plan_raw', [])

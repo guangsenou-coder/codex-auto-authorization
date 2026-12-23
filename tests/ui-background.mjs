@@ -12,9 +12,9 @@ const h=createHarness([
 ]);
 const {els,calls,flush,change,select,rowNode}=h;
 await flush();assert(calls.every(c=>!c.options.method),'startup is read-only');assert(!calls.some(c=>c.path.startsWith('/api/logs')),'logs lazy-loaded');
-assert.equal(els['count-ready'].textContent,'2');assert.equal(els['count-verify'].textContent,'1');assert.equal(els['runnable-count'].textContent,'4 个');assert.equal(els['task-progress'].hidden,true,'no lifetime 100%');
+assert.equal(els['count-ready'].textContent,'2');assert.equal(els['count-verify'].textContent,'1');assert.equal(els['runnable-count'].textContent,'3 个');assert.equal(els['task-progress'].hidden,true,'no lifetime 100%');
 assert.equal(rowNode('pending').children[1].children[0].textContent,'<img src=x onerror=alert(1)>@example.test','email rendered literally');
-els['run-btn'].click();await flush();let runs=calls.filter(c=>c.path==='/api/run');let body=JSON.parse(runs.at(-1).options.body);assert.deepEqual(body.ids,['pending','totp','manual','network']);assert.equal(body.mode,'background');assert.equal(body.workers,'auto');
+els['run-btn'].click();await flush();let runs=calls.filter(c=>c.path==='/api/run');let body=JSON.parse(runs.at(-1).options.body);assert.deepEqual(body.ids,['pending','totp','network']);assert.equal(body.mode,'background');assert.equal(body.workers,'auto');
 change('worker-mode','manual');change('workers','20');els['run-btn'].click();await flush();assert.equal(els['confirm-dialog'].open,true,'high concurrency gets explicit confirmation');els['confirm-accept'].click();await flush();assert.equal(JSON.parse(calls.filter(c=>c.path==='/api/run').at(-1).options.body).workers,20);
 const priorRuns=calls.filter(c=>c.path==='/api/run').length;rowNode('manual').children[5].children[0].children[0].click();await flush();assert(els['verify-dialog'].open);assert.equal(calls.filter(c=>c.path==='/api/run').length,priorRuns,'guide does not start login');assert.match(els['verify-instructions'].textContent,/验证器动态码不能代替/);
 els['verify-open'].click();await flush();body=JSON.parse(calls.filter(c=>c.path==='/api/run').at(-1).options.body);assert.deepEqual(body.ids,['manual']);assert.equal(body.mode,'visible');assert.equal(body.workers,1);assert.equal(calls.filter(c=>c.path==='/api/run').at(-1).options.headers['X-CSRF-Token'],'SYNTHETIC_CSRF');els['close-verify'].click();

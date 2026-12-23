@@ -79,6 +79,17 @@ def _account_start(value):
     return bool(re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', first))
 
 
+
+def _mail_url_continuation(url, suffix):
+    # Legacy bearer paths may wrap inside a token. A query-key continuation is
+    # allowed ONLY after this specific provider's exact '/v1/code?' endpoint.
+    if re.fullmatch(r'[A-Za-z0-9_-]{1,512}', suffix):
+        return True
+    normalized = re.sub(r'^https\\://', 'https://', str(url).strip(), flags=re.I)
+    return bool(re.fullmatch(r'https://icmail\.jipwo\.com(?::443)?/v1/code\?', normalized, re.I)
+                and re.fullmatch(r'token=icm_[A-Za-z0-9_-]{1,256}', suffix))
+
+
 def _wrapped_rows(lines):
     """Join strictly typed visual-wrap continuations without merging accounts.
 
@@ -117,7 +128,7 @@ def _wrapped_rows(lines):
                 next_number, following = lines[position]
                 suffix = following.strip()
                 if (next_number != last_number + 1 or _account_start(following) or
-                        not re.fullmatch(r'[A-Za-z0-9_-]{1,512}', suffix)):
+                        not _mail_url_continuation(line.split('----', 3)[3], suffix)):
                     break
                 line += suffix
                 last_number = next_number
@@ -186,7 +197,7 @@ def parse_accounts(text: str):
                     while position < len(lines):
                         next_number, continuation = lines[position]
                         if (next_number != last_number + 1 or
-                                not re.fullmatch(r'[A-Za-z0-9_-]{1,512}', continuation.strip()) or
+                                not _mail_url_continuation(url, continuation.strip()) or
                                 _account_start(continuation)):
                             break
                         url += continuation.strip()
@@ -238,7 +249,7 @@ def parse_accounts(text: str):
                 'email': '邮箱格式不正确',
                 'password': '密码不能为空',
                 'totp': '2FA 密钥格式不正确，请检查长期密钥或 otpauth 链接',
-                'mail_code_url': '收码链接格式不正确，仅支持指定 HTTPS 收码地址',
+                'mail_code_url': '收码链接格式不正确，应为完整的公网 HTTPS 地址（包括链接参数）',
             }
             errors.append({'line': line_number, 'error': messages[field]})
     return accounts, errors
@@ -265,6 +276,13 @@ class AccountStore:
                 db.execute("ALTER TABLE accounts ADD COLUMN error_code TEXT NOT NULL DEFAULT ''")
             if 'has_mail_code' not in columns:
                 db.execute("ALTER TABLE accounts ADD COLUMN has_mail_code INTEGER NOT NULL DEFAULT 0")
+            # A persisted explicit challenge survives a process restart. Do not
+            # infer one from free-text history or touch already completed rows.
+            challenge_codes = ('email_otp_required', 'sms_otp_required', 'sso_required',
+                               'captcha_required', 'browser_verification_required', 'manual_required', 'page_unrecognized')
+            placeholders = ','.join('?' for _ in challenge_codes)
+            db.execute(f"UPDATE accounts SET status='needs_manual', stage='上次任务已中断；仍需完成已识别的官方验证', updated_at=? WHERE status='running' AND error_code IN ({placeholders})",
+                       (now_iso(), *challenge_codes))
             db.execute("UPDATE accounts SET status='cancelled', stage='上次运行已中断，可重新授权', updated_at=? WHERE status='running'", (now_iso(),))
 
     @contextmanager

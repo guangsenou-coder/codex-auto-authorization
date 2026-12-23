@@ -13,7 +13,7 @@ class ReleaseContractTests(unittest.TestCase):
                     capabilities=list(REQUIRED_CAPABILITIES))
 
     def test_current_release_has_explicit_parser_capability(self):
-        self.assertEqual(APP_VERSION, '3.6.1-share-import-fix')
+        self.assertEqual(APP_VERSION, '3.6.3-verification-state-ux')
         self.assertIn('four_field_import_v1', REQUIRED_CAPABILITIES)
         self.assertTrue(compatible_health(self.payload()))
 

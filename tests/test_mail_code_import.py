@@ -96,7 +96,7 @@ class FourFieldImportTests(unittest.TestCase):
                         'https://127.0.0.1/mailcode/c/SYNTHETIC_TOKEN',
                         'https://hub.norelvia.com.evil.test/mailcode/c/SYNTHETIC_TOKEN',
                         'https://user:password@hub.norelvia.com/mailcode/c/SYNTHETIC_TOKEN',
-                        URL+'?password=SYNTHETIC_PRIVATE',URL+'#SYNTHETIC_PRIVATE'):
+                        URL+'#SYNTHETIC_PRIVATE'):
             records,errors=parse_accounts(row(url=invalid)+'\ngood@example.test----pwd')
             self.assertEqual(len(records),1)
             self.assertEqual(records[0]['email'],'good@example.test')

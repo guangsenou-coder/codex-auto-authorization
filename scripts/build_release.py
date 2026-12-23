@@ -21,7 +21,7 @@ ROOT_FILES = (
     'concurrency_policy.py', 'exporters.py', 'local_client.py', 'mail_codes.py',
     'network_settings.py', 'oauth_flow.py', 'open_workspace.py', 'portable_paths.py',
     'release_info.py', 'remote_workspace.py', 'security.py', 'store.py',
-    'web_checks.py', 'web_login.py', 'launcher.ps1', 'requirements.txt',
+    'web_checks.py', 'web_login.py', 'verification_history.py', 'launcher.ps1', 'requirements.txt',
     'service_release.json', '启动工作台.cmd', '停止工具.cmd', '检查状态.cmd',
     '检查环境.cmd', '启动并复制登录码.cmd', '一键复制成功账号JSON.cmd',
     'README.md', 'LICENSE', 'SECURITY.md', 'CHANGELOG.md', 'THIRD_PARTY_NOTICES.md',
@@ -87,6 +87,12 @@ def source_files(root: Path) -> dict[str, Path]:
         if not path.is_file():
             raise ValueError('Required public source file missing: ' + name)
         checked_path(root, path)
+        files[name] = path
+    for name in ('static/cloudlight-inter.woff2', 'static/cloudlight-inter-LICENSE.txt'):
+        path = root / name
+        checked_path(root, path)
+        if not path.is_file():
+            raise ValueError('Required local font asset missing: ' + name)
         files[name] = path
     for folder, extensions in SOURCE_TREES.items():
         tree = root / folder

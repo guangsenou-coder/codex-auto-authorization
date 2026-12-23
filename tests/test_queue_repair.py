@@ -96,9 +96,12 @@ class QueueRepairTests(unittest.TestCase):
         self.assertEqual(sum(r['error_code'] == 'account_deactivated' for r in states), 10)
         self.assertNotIn('SECRET_PASSWORD', str(states) + str(self.store.events()))
         manager.authorizer = lambda account, *args, **kwargs: tokens(account)
-        self.assertEqual(manager.start(workers=8), 30)
+        # Known email challenges without a mailbox do not become auto-retries.
+        queued = manager.start(workers=8)
         self.wait(manager)
-        self.assertEqual(sum(r['status'] == 'success' for r in self.store.list_accounts()), 40)
+        self.assertEqual(queued, 20)
+        self.assertEqual(sum(r['status'] == 'success' for r in self.store.list_accounts()), 30)
+        self.assertEqual(sum(r['error_code'] == 'email_otp_required' for r in self.store.list_accounts()), 10)
 
     def test_stop_cancel_and_restart_preserves_success(self):
         rows = self.import_rows(50)

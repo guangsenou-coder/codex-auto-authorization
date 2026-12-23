@@ -123,7 +123,7 @@ if ($Action -eq 'Stop') {
     if ($owned -and -not (ServiceHealthy)) { throw '无法确认本目录服务及任务状态，未关闭进程。请检查原版窗口或日志；账号数据不删除。' }
     $numbers = @()
     if ($owned) { $numbers += [int]$listener.OwningProcess }
-    if (Test-Path -LiteralPath $StatePath) { $numbers += @((Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json).process_ids) }
+    if (Test-Path -LiteralPath $StatePath) { $numbers += @((Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json).process_ids) }
     foreach ($number in ($numbers | Select-Object -Unique)) {
         if ($number -and (Owned ([int]$number))) { Stop-Process -Id ([int]$number) -ErrorAction SilentlyContinue }
     }

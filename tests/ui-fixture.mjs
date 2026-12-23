@@ -37,6 +37,11 @@ export function createHarness(rows){
     return {ok:true,status:200,headers:{get:(name)=>name==='Content-Type'?'application/json':null},json:async()=>data,text:async()=>JSON.stringify([{synthetic:true}]),blob:async()=>new Blob(['SYNTHETIC_ONLY'])};
   };
   const context={window:{},document:{getElementById:id=>els[id]||null,querySelector:selector=>selector==='.side-panel'?sidePanel:selector==='.overview'?overview:null,createElement:tag=>new Element(tag),createDocumentFragment:()=>new Element('fragment'),body:new Element()},fetch,navigator:{clipboard:{writeText:async(text)=>clipboard.push(text)}},setTimeout:(f,ms)=>{const timer={f,ms};timers.push(timer);return timer;},clearTimeout(){},AbortController,FormData,URLSearchParams,URL:{createObjectURL:blob=>{blobs.push(blob);return'blob:synthetic';},revokeObjectURL(){}},Blob,Set,Map,Date,Error,TypeError,Object,Number,JSON,String,Promise};
+  // The B-layout creates this optional export opener at runtime, not in index.html.
+  // Verify its real creation site, then model that one dynamic button in the unit harness.
+  const layout=fs.readFileSync(new URL('static/workbench-b.js',root),'utf8');
+  assert(layout.includes("btn('b-open-export','导出',()=>openPanel('export'))"),'missing dynamic export opener creation');
+  els['b-open-export']=new Element('button');
   vm.createContext(context);
   for(const file of ['static/workspace-model.js','static/app.js']){const js=fs.readFileSync(new URL(file,root),'utf8');assert(!js.includes('innerHTML')&&!js.includes('localStorage'),'do not cache credentials or inject HTML');for(const m of js.matchAll(/\$\("([^"\n]+)"\)/g))assert(els[m[1]],`missing id ${m[1]}`);vm.runInContext(js,context);}
   const flush=async()=>{for(let i=0;i<60;i++)await Promise.resolve();};

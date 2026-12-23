@@ -17,7 +17,7 @@ const h=createHarness([
 ]);
 const {els,state,calls,flush,select,rowNode,change,config}=h;
 await flush();assert.equal(els['stop-btn'].hidden,true);
-assert.match(els['run-btn'].textContent,/一键处理账号 · 3 个/);
+assert.match(els['run-btn'].textContent,/一键处理账号 · 2 个/);
 assert.match(els['web-check-btn'].textContent,/邮箱账号登录网页版检查 · 3 个/);
 assert.match(rowNode('cancelled').children[2].children[0].textContent,/待继续（上次已中断）/);
 assert.match(rowNode('dead').children[2].children[0].textContent,/Codex 提示停用/);
@@ -29,7 +29,9 @@ assert(!calls.some(c=>c.path==='/api/run'),'website button never silently reruns
 assert.equal(JSON.stringify(state.accounts),oauthBefore,'website check does not rewrite OAuth status/plan');
 select('email');els['web-check-btn'].click();await flush();run=calls.filter(c=>c.path==='/api/web/run').at(-1);assert.deepEqual(JSON.parse(run.options.body).ids,['email'],'explicit selection wins');
 els['clear-selection'].click();select('plus');assert(!els['web-check-btn'].disabled,'explicit website checks can recheck OAuth-success accounts');els['web-check-btn'].click();await flush();assert.deepEqual(JSON.parse(calls.filter(c=>c.path==='/api/web/run').at(-1).options.body).ids,['plus']);els['clear-selection'].click();select('dead');els['web-check-btn'].click();await flush();assert.deepEqual(JSON.parse(calls.filter(c=>c.path==='/api/web/run').at(-1).options.body).ids,['dead'],'explicit selected OAuth deactivation can be checked independently');els['clear-selection'].click();select('active');assert(els['web-check-btn'].disabled);assert.match(els['web-check-btn'].textContent,/0 个/,'zero eligible selected must not silently check all');
-els['clear-selection'].click();select('email');els['run-btn'].click();await flush();assert.deepEqual(JSON.parse(calls.filter(c=>c.path==='/api/run').at(-1).options.body).ids,['email'],'main pass includes email verification state');
+els['clear-selection'].click();select('email');const beforeBlocked=calls.filter(c=>c.path==='/api/run').length;assert(els['run-btn'].disabled,'known email challenge without mailbox is not auto retried');els['run-btn'].click();await flush();assert.equal(calls.filter(c=>c.path==='/api/run').length,beforeBlocked);assert.match(els['run-scope'].textContent,/缺邮箱收码/);
+// A configured link preserves the original permitted background path; manual official verification remains a separate action.
+state.accounts.find(a=>a.id==='email').has_mail_code=true;els['refresh-btn'].click();await flush();assert(!els['run-btn'].disabled);els['run-btn'].click();await flush();assert.deepEqual(JSON.parse(calls.filter(c=>c.path==='/api/run').at(-1).options.body).ids,['email'],'email challenge with mailbox remains eligible');state.accounts.find(a=>a.id==='email').has_mail_code=false;els['refresh-btn'].click();await flush();
 els['clear-selection'].click();
 state.web_checks={
  email:{status:'login_success',identity_verified:true,checked_email:'email@example.test',plan_type:'plus',message:'verified'},
@@ -39,7 +41,7 @@ state.web_checks={
 };
 els['refresh-btn'].click();await flush();
 assert.match(rowNode('email').children[2].children[1].textContent,/网页版：可登录 · Plus/);
-assert.equal(rowNode('email').children[2].children[0].textContent,'等邮箱验证码','OAuth and website result are independent');
+assert.equal(rowNode('email').children[2].children[0].textContent,'需要邮箱验证码','OAuth and website result are independent');
 assert.match(rowNode('cancelled').children[2].children[1].textContent,/超时，尚未确认/);
 assert.match(rowNode('failed').children[2].children[1].textContent,/尚未确认/,'unverified success cannot appear green');
 assert.match(rowNode('dead').children[2].children[1].textContent,/官网明确停用/);

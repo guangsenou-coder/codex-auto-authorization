@@ -31,6 +31,8 @@ MESSAGES = {
     'cancelled': '网页版检查已中断，可再次检查；不代表账号停用',
 }
 FINAL_STATUSES = frozenset(MESSAGES) - {'queued', 'running'}
+MANUAL_STATUSES = frozenset(('email_otp_required', 'sms_otp_required',
+                             'sso_required', 'browser_verification_required'))
 PLAN_TYPES = frozenset(('plus', 'pro', 'team', 'business', 'enterprise', 'edu', 'go',
                         'free', 'trial', 'unknown'))
 STAGE_MESSAGES = {
@@ -139,7 +141,7 @@ class WebCheckManager:
         value = value if isinstance(value, dict) else {}
         raw_status = value.get('status')
         status = raw_status if isinstance(raw_status, str) and raw_status in FINAL_STATUSES else 'unrecognized'
-        if cancelled:
+        if cancelled and status not in MANUAL_STATUSES:
             status = 'cancelled'
         email = value.get('checked_email')
         matches = isinstance(email, str) and email.strip().casefold() == expected_email.strip().casefold()
@@ -154,6 +156,8 @@ class WebCheckManager:
         stage = value.get('stage', value.get('diagnostic_stage', ''))
         stage = stage if isinstance(stage, str) and stage in STAGE_MESSAGES else ''
         message = MESSAGES[status]
+        if cancelled and status in MANUAL_STATUSES:
+            message = '本轮已停止；' + message
         if status in ('timeout', 'unrecognized') and stage:
             message += '（最后步骤：' + STAGE_MESSAGES[stage] + '）'
         return {'status': status, 'message': message, 'plan_type': plan, 'stage': stage,
@@ -361,10 +365,19 @@ class WebCheckManager:
                 value = checker(account, on_status, cancel, **options)
                 if isinstance(value, dict) and not value.get('stage') and last_stage:
                     value = {**value, 'stage': last_stage}
+                # Compatibility with an interrupted checker: retain only its
+                # currently observed finite challenge, not earlier run history.
+                known_manual = visible_control.get('_manual_status', '') if visible_control else ''
+                if (known_manual in MANUAL_STATUSES and isinstance(value, dict)
+                        and value.get('status') in ('cancelled', 'timeout', 'browser_failed')):
+                    value = {**value, 'status': known_manual}
                 result = self._public_result(value, account['email'], cancel.is_set())
             except Exception as exc:
                 code = getattr(exc, 'code', 'unrecognized')
                 code = code if isinstance(code, str) and code in FINAL_STATUSES else 'unrecognized'
+                known_manual = visible_control.get('_manual_status', '') if visible_control else ''
+                if known_manual in MANUAL_STATUSES and code in ('cancelled', 'timeout', 'browser_failed', 'unrecognized'):
+                    code = known_manual
                 result = self._public_result({'status': code}, account['email'] if account else '', cancel.is_set())
             # Closing or stopping a retained, verified session must not erase
             # the fact that this exact account already completed web login.

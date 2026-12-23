@@ -33,7 +33,9 @@ def diagnostic_hint(value):
 
 
 class ManualRequired(ValueError):
-    code = 'manual_required'
+    def __init__(self, message, code='manual_required'):
+        super().__init__(message)
+        self.code = code if code in MANUAL_CODES else 'manual_required'
 
 
 class BatchManager:
@@ -62,6 +64,8 @@ class BatchManager:
         worker_mode = validate_worker_request(workers)
         if ids is not None and (not isinstance(ids, list) or any(not isinstance(v, str) for v in ids)):
             raise ValueError('账号选择格式错误')
+        if ids == []:
+            raise ValueError('没有选择需要处理的账号')
         if mode not in ('background', 'visible'):
             raise ValueError('授权运行模式无效')
         if mode == 'visible' and (workers != 1 or not ids or len(ids) != 1):
@@ -88,9 +92,11 @@ class BatchManager:
             rows = [a for a in self.store.list_accounts()
                     if a['status'] in ('pending', 'failed', 'cancelled', 'needs_manual')
                     and (a.get('error_code') != 'account_deactivated' or mode == 'visible')
+                    and (mode == 'visible' or a.get('error_code') != 'email_otp_required'
+                         or bool(a.get('has_mail_code')))
                     and (not selected or a['id'] in selected)]
             if not rows:
-                raise ValueError('没有待授权账号；成功或已停用账号不会自动重复授权')
+                raise ValueError('没有可自动处理的账号；成功、已停用及缺少收码方式的邮箱验证账号不会自动重试')
             effective_workers = resolve_workers(workers, len(rows))
             with self.lock:
                 self.workers = effective_workers
@@ -176,6 +182,7 @@ class BatchManager:
     def _run_one(self, account_id, cancel, mode):
         account, sensitive = None, []
         attempt, max_attempts = 0, 2 if mode == 'background' else 1
+        last_manual = ''
         try:
             if cancel.is_set():
                 self.store.update_status(account_id, 'cancelled', '已停止，未发起登录')
@@ -186,15 +193,25 @@ class BatchManager:
             self.store.add_event(account['email'], '开始授权')
 
             def on_status(status, message):
+                nonlocal last_manual
                 if cancel.is_set():
                     return
+                # The engine's finite messages retain the original two-argument
+                # callback contract. Never infer a factor from arbitrary text.
+                from oauth_flow import MANUAL_MESSAGES
+                known = next((key for key, text in MANUAL_MESSAGES.items()
+                              if status == 'needs_manual' and message == text), '')
                 message = safe_message(message, sensitive)
-                if status == 'needs_manual' and mode == 'background':
-                    # Compatibility guard for authorizers which only signal manual via callback.
-                    raise ManualRequired(message)
+                if status == 'needs_manual':
+                    last_manual = known or 'manual_required'
+                    if mode == 'background':
+                        raise ManualRequired(message, last_manual)
+                else:
+                    last_manual = ''
                 status = status if status in ('running', 'needs_manual') else 'running'
                 prefix = f'第{attempt}/2次：' if mode == 'background' else ''
-                self.store.update_status(account_id, status, prefix + message)
+                self.store.update_status(account_id, status, prefix + message,
+                                         error_code=last_manual if status == 'needs_manual' else '')
                 self.store.add_event(account['email'], prefix + message)
 
             if self.authorizer is None:
@@ -213,6 +230,8 @@ class BatchManager:
                 if cancel.is_set():
                     self.store.update_status(account_id, 'cancelled', '已停止', error_code='cancelled')
                     return
+                # A new isolated attempt must not inherit the previous window's challenge.
+                last_manual = ''
                 stage = ('第1/2次：正在后台授权' if attempt == 1 else '正在自动复核(2/2)') if mode == 'background' else '正在打开所选授权窗口'
                 self.store.update_status(account_id, 'running', stage)
                 self.store.add_event(account['email'], stage)
@@ -248,7 +267,15 @@ class BatchManager:
             message += diagnostic_hint(getattr(exc, 'diagnostic', None))
             if attempt == 2 and not cancel.is_set() and code != 'cancelled':
                 message = '已自动复核两次，仍未完成：' + message
-            if cancel.is_set() or code == 'cancelled':
+            known_manual = code if code in MANUAL_CODES else last_manual
+            interrupted = cancel.is_set() or code in ('cancelled', 'timeout', 'browser_closed', 'browser_failed')
+            if interrupted and known_manual:
+                from oauth_flow import MANUAL_MESSAGES
+                status, code = 'needs_manual', known_manual
+                end = '本轮已停止' if cancel.is_set() or getattr(exc, 'code', '') == 'cancelled' else '本轮已结束'
+                message = end + '；' + MANUAL_MESSAGES[code]
+                stage = message
+            elif cancel.is_set() or code == 'cancelled':
                 status, stage, code = 'cancelled', '已停止', 'cancelled'
             elif code in MANUAL_CODES:
                 status, stage = 'needs_manual', message
@@ -257,7 +284,7 @@ class BatchManager:
             else:
                 status, stage = 'failed', ('已自动复核两次，仍未完成授权' if attempt == 2 else '授权未完成')
             self.store.update_status(account_id, status, stage, message, error_code=code)
-            self.store.add_event(email, stage if status == 'cancelled' else stage + '：' + message)
+            self.store.add_event(email, stage if status == 'cancelled' or stage == message else stage + '：' + message)
 
     def _finished(self, future, generation=None):
         with self.lock:

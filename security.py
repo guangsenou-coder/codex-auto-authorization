@@ -92,11 +92,15 @@ def safe_message(value: object, sensitive_values=()) -> str:
     for item in sensitive_values:
         if item and len(str(item)) >= 3:
             text = text.replace(str(item), '[已隐藏]')
+    # Both the raw escaped export URL and its normalized form are private.
+    text = re.sub(r'https?\\?://icmail\.jipwo\.com(?::443)?/v1/code\?[^\s<>"\']+',
+                  '[收码链接已隐藏]', text, flags=re.I)
+    text = re.sub(r'\bicm_[A-Za-z0-9_-]{16,256}', '[收码凭据已隐藏]', text)
     # Mailbox links are bearer credentials even without a query string.
     # Never expose their path tokens in status/errors/problem reports.
     text = re.sub(r'https?\\?://hub\.norelvia\.com(?::443)?/mailcode/c/[^\s<>"\']+',
                   '[收码链接已隐藏]', text, flags=re.I)
-    text = re.sub(r'(https?://[^\s?#]+)[?#][^\s]*', r'\1?[已隐藏]', text)
+    text = re.sub(r'(https?\\?://[^\s?#]+)[?#][^\s]*', r'\1?[已隐藏]', text)
     text = re.sub(r'\b(?:eyJ|rt_|at_)[A-Za-z0-9_.~-]{16,}', '[凭据已隐藏]', text)
     text = re.sub(r'(?<!\w)\d{6}(?!\w)', '[动态码已隐藏]', text)
     return text[:500]

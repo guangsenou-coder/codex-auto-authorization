@@ -58,3 +58,8 @@ certifi 的证书是公开 CA 信任根，不是用户私钥；其 MPL-2.0 文�
 - [Visual Studio 2022 redistribution list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)
 
 Microsoft 许可文本的 UTF-8 副本由官方页面链接的 DOCX 可见正文段落提取，仅规范化段落空白；官方原文及来源文档摘要见 `COMPONENTS.json`。
+
+
+## 界面字体
+
+`static/cloudlight-inter.woff2` 为现有 Inter 字体资源，随附原始 SIL Open Font License 1.1：`static/cloudlight-inter-LICENSE.txt`。中文字体使用系统已有字体回退，不分发系统字体。

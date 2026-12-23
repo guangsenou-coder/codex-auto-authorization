@@ -1,7 +1,8 @@
 {
   "service": "codex-batch-authorizer",
-  "version": "3.6.1-share-import-fix",
+  "version": "3.6.3-verification-state-ux",
   "required_capabilities": [
-    "four_field_import_v1"
+    "four_field_import_v1",
+    "mailbox_icmail_v1"
   ]
 }

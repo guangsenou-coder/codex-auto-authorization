@@ -823,16 +823,25 @@ def _wait_for_callback(page, browser, callback, account, on_status, cancel_event
     attempts, fingerprint, idle_since = set(), None, time.monotonic()
     last_manual = None
     factor_since = None
+
+    def ended(message, code, diagnostic=None):
+        # Ending an operation does not erase a factor actually observed in this
+        # window. Queue liveness remains independent of account diagnosis.
+        if last_manual in MANUAL_MESSAGES:
+            return AuthorizationError(message + '；' + MANUAL_MESSAGES[last_manual],
+                                      last_manual, diagnostic)
+        return AuthorizationError(message, code, diagnostic)
+
     while not callback.event.is_set():
         if window_guard is not None:
             window_guard.check()
         if cancel_event.is_set():
-            raise AuthorizationError('授权已取消。', 'cancelled')
+            raise ended('本轮已停止', 'cancelled')
         now = time.monotonic()
         if now >= deadline:
-            raise AuthorizationError('授权总等待时间已到。', 'timeout', _page_diagnostic(page, attempts))
+            raise ended('本轮等待时间已到', 'timeout', _page_diagnostic(page, attempts))
         if not browser.is_connected() or page.is_closed():
-            raise AuthorizationError('授权浏览器已关闭。', 'browser_closed')
+            raise ended('授权窗口已关闭', 'browser_closed')
         try:
             visible_text = page.locator('body').inner_text(timeout=1000)
             current = hashlib.sha256((page.url + visible_text).encode()).digest()
@@ -854,8 +863,8 @@ def _wait_for_callback(page, browser, callback, account, on_status, cancel_event
                 idle_since = time.monotonic()
         except AuthorizationError as error:
             if error.code == 'cancelled':
-                # Do not perform further DOM diagnostics after the user stops.
-                raise
+                # Preserve a known challenge without further DOM access on stop.
+                raise ended('本轮已停止', 'cancelled') from None
             if manual_wait and error.code == 'browser_verification_required':
                 action = 'browser_verification_required'
             else:
@@ -888,12 +897,18 @@ def _wait_for_callback(page, browser, callback, account, on_status, cancel_event
             if reason != last_manual:
                 on_status('needs_manual', MANUAL_MESSAGES[reason])
                 last_manual = reason
-        elif action == 'waiting' and last_manual:
+        elif action in ('waiting', 'factor_pending') and last_manual:
             on_status('running', '已继续账号登录，等待官方回调。')
             last_manual = None
         # Playwright needs event-loop pumping for scripted page transitions.
-        _raise_if_cancelled(cancel_event)
-        page.wait_for_timeout(200)
+        if cancel_event.is_set():
+            raise ended('本轮已停止', 'cancelled')
+        try:
+            page.wait_for_timeout(200)
+        except Exception:
+            if last_manual in MANUAL_MESSAGES:
+                raise ended('授权窗口已结束', 'browser_closed') from None
+            raise
 
 
 def _browser_proxy(proxy_url):

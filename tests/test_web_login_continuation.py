@@ -135,9 +135,9 @@ class VisibleContinuationTests(unittest.TestCase):
         self.assertIn(('web_stage','email_code_submitted'),self.reports)
         source.poll_code.assert_called_once();source.close.assert_called_once()
 
-    def test_cancel_during_manual_wait_returns_cancelled(self):
+    def test_cancel_during_manual_wait_preserves_observed_challenge(self):
         result=self.run_engine('challenge',cancel_on_manual=True)
-        self.assertEqual(result['status'],'cancelled')
+        self.assertEqual(result['status'],'browser_verification_required')
         self.assertFalse(result['identity_verified'])
 
     def test_sms_stable_manual_page_remains_open_without_submitting_totp(self):

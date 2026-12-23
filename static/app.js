@@ -30,10 +30,13 @@
   const queue = () => isWebQueue() ? webQueue() : state || {};
   const anyRunning = () => !!state?.running || !!webQueue().running;
   const stopping = () => anyRunning() && (!!queue().stopping || stopRequested);
-  const unresolved = (a) => a.status !== "success" && a.status !== "running" && a.error_code !== "account_deactivated";
-  const processingRows = () => (selected.size ? state?.accounts.filter((a) => selected.has(a.id)) || [] : state?.accounts || []).filter(unresolved);
-  const websiteRows = () => selected.size ? (state?.accounts || []).filter((a) => selected.has(a.id) && a.status !== "running") : processingRows();
+  const unresolved = (a) => M.backgroundEligible(a);
+  const processingScope = () => selected.size ? (state?.accounts || []).filter((a) => selected.has(a.id)) : state?.accounts || [];
+  const processingRows = () => processingScope().filter(unresolved);
   const websiteResult = (id) => state?.web_checks?.[id];
+  const websiteBlocked = (a) => a.has_mail_code !== true && websiteResult(a.id)?.status === "email_otp_required";
+  const websiteScope = () => selected.size ? processingScope().filter((a) => a.status !== "running") : processingScope().filter((a) => a.status !== "success" && a.status !== "running" && a.error_code !== "account_deactivated");
+  const websiteRows = () => websiteScope().filter((a) => !websiteBlocked(a));
   const canOpenWebsite = (id) => ready() && (!anyRunning() || (websiteResult(id)?.window_open === true && !state?.running));
   const webOpenTitle = (id) => !ready() ? "正在连接，请稍等" : anyRunning() && !websiteResult(id)?.window_open ? "其他任务正在运行，请等待完成或主动停止后再继续此账号" : "打开此账号的官方 ChatGPT 登录窗口；完成官网验证后自动核对身份";
   function queueCounts() {
@@ -95,11 +98,11 @@
     rowsSignature = signature;
     const fragment = document.createDocumentFragment();
     for (const a of rows) {
-      const row = make("tr"); row.classList.toggle("is-selected", selected.has(a.id)); row.setAttribute("data-account-id", a.id);
+      const row = make("tr"); row.classList.toggle("is-selected", selected.has(a.id)); row.setAttribute("data-account-id", a.id); row.setAttribute("data-updated-at", a.updated_at || ""); row.setAttribute("data-status", a.status || ""); row.setAttribute("data-error-code", a.error_code || ""); row.setAttribute("data-has-mail-code", String(a.has_mail_code === true)); row.setAttribute("data-blocked-email", String(M.blockedEmail(a))); row.setAttribute("data-verification-history", String(!!M.verificationHistory(a)));
       const checkCell = make("td"), check = make("input"); check.type = "checkbox"; check.checked = selected.has(a.id); check.setAttribute("aria-label", `选择 ${a.email}`);
       check.addEventListener("change", () => { check.checked ? selected.add(a.id) : selected.delete(a.id); row.classList.toggle("is-selected", check.checked); renderControls(); }); checkCell.append(check); row.append(checkCell);
       const email = make("td", undefined, "email-cell"); email.append(button(a.email, () => openDetail(a.id), "email-label")); email.append(make("div", (a.has_totp ? "已提供验证器密钥" : "未提供验证器密钥") + (a.has_mail_code ? " · 已配置自动邮箱收码" : ""), "account-meta")); row.append(email);
-      const status = make("td"), badge = make("span", M.label(a), "badge " + (["success","failed","needs_manual","running","pending","cancelled"].includes(a.status) ? a.status : "")); status.append(badge);
+      const status = make("td"), badge = make("span", M.label(a), "badge " + (M.challengeCode(a) ? "needs_manual" : ["success","failed","needs_manual","running","pending","cancelled"].includes(a.status) ? a.status : "")); status.append(badge);
       badge.title = a.status === "success" ? "Codex 已授权；此状态与下方网页版登录结果分开记录" : "Codex 授权结果";
       const web = websiteResult(a.id), webInfo = M.webResult(web, a.email);
       const webLine = make("div", webInfo.label, "web-result " + webInfo.kind);
@@ -112,7 +115,7 @@
       planCell.title = rawPlan ? `授权返回标签：${rawPlan}` : M.plan(a);
       if (a.plan_group === "Business") planCell.append(make("div", "团队 / 组织套餐", "account-meta"));
       row.append(planCell);
-      const reason = M.remedy(a), cell = make("td"); cell.append(make("div", a.status === "running" ? a.stage || reason.title : M.webContext(a, web) || reason.text, a.status === "running" ? "row-stage" : "row-reason")); row.append(cell);
+      const reason = M.remedy(a), cell = make("td"); cell.setAttribute("data-reason-title", reason.title); cell.append(make("div", a.status === "running" ? a.stage || reason.title : M.blockedEmail(a) || M.verificationHistory(a) ? reason.text : M.webContext(a, web) || reason.text, a.status === "running" ? "row-stage" : "row-reason")); row.append(cell);
       const actionCell = make("td"), actions = make("div", undefined, "row-actions");
       // A manual-verification row remains actionable while a background batch is
       // running. Clicking it opens the guide; the guide can stop the batch and
@@ -137,12 +140,14 @@
     const ok = ready(), running = anyRunning(), isStopping = stopping(), scope = scoped(), runnable = processingRows(), webRows = websiteRows();
     $("open-import").disabled = !ok || running;
     $("run-btn").disabled = !ok || running || !runnable.length;
-    text("run-btn", isStopping ? "停止中，等待当前操作退出…" : running ? "正在处理，请稍等…" : `一键处理账号 · ${runnable.length} 个 · ${concurrencyLabel(runnable.length)}`);
+    $("run-btn").title = selected.size ? `仅处理勾选账号中的 ${runnable.length} 个可继续项；已知邮箱验证且未配置收码的项跳过。` : `处理全池 ${runnable.length} 个可继续项，不随列表筛选变化；可勾选账号缩小范围。`;
+    text("run-btn", isStopping ? "停止中，等待当前操作退出…" : running ? "正在处理，请稍等…" : `一键处理账号 · ${runnable.length} 个 · ${concurrencyLabel(runnable.length)} · ${selected.size ? "所选" : "全池"}`);
     $("web-check-btn").disabled = !ok || running || !webRows.length;
     text("web-check-btn", `邮箱账号登录网页版检查 · ${webRows.length} 个 · ${concurrencyLabel(webRows.length)}`);
-    text("web-check-scope", selected.size ? `网页检查范围：所选 ${webRows.length} 个账号（可复核 Codex 成功或停用记录）` : `网页检查范围：自动选中邮箱验证及其他未成功账号 ${webRows.length} 个`);
+    text("web-check-scope", (selected.size ? `网页检查范围：所选中可检查 ${webRows.length} 个（可复核 Codex 成功或停用记录）` : `网页检查范围：全池未完成中可检查 ${webRows.length} 个`) + `；${websiteScope().filter(websiteBlocked).length} 个网页已确认需邮箱且未配置收码，已略过；需手动完成。`);
     text("runnable-count", running ? `本轮 ${queue().task_total || 0} 个` : `${runnable.length} 个`);
-    text("run-scope", running ? (webQueue().running ? "范围：网页登录检查队列" : "范围：已启动的本轮队列") : selected.size ? `范围：所选 ${selected.size} 个账号` : "范围：全部未成功且未明确停用账号");
+    const emailBlocked = processingScope().filter(M.blockedEmail).length;
+    text("run-scope", running ? (webQueue().running ? "范围：网页登录检查队列" : "范围：已启动的本轮队列") : `${selected.size ? `范围：所选 ${selected.size} 个` : "范围：全池未完成（不随列表筛选变化）"} · 可处理 ${runnable.length} 个${emailBlocked ? ` · ${emailBlocked} 个缺邮箱收码，已跳过；请点行内“手动邮箱验证”` : ""}`);
     $("stop-btn").hidden = !running; $("stop-btn").disabled = !ok || !running || isStopping;
     text("stop-btn", isStopping ? "已请求停止，正在退出…" : "停止本轮任务");
     const automatic = workerMode() === "auto", nextWorkers = M.effectiveWorkers(runnable.length, automatic ? "auto" : Number(manualWorkerValue));
@@ -185,6 +190,7 @@
     // them after one successful account hid website continuation below the fold.
     document.querySelector('.side-panel').classList.toggle('export-first', false);
     document.querySelector('.overview').classList.toggle('has-accounts', rows.length > 0);
+    for (const f of tabFilters) $("tab-"+f).setAttribute("data-count", rows.filter(a=>M.matches(a,f)).length);
     text("count-total", rows.length); text("count-ready", paid.length); text("count-verify", manual.length); text("count-issues", issues.length);
     text("all-note", `Codex 授权成功 ${rows.filter((a) => a.status === "success").length} 个 · 结果保留`);
     text("ready-note", planBreakdown(paid));
@@ -250,14 +256,15 @@
   function finishConfirm(value) { const resolve=confirmResolve;confirmResolve=null;$("confirm-dialog").close();resolve?.(value); }
   async function runRows(rows) {
     if(!ready()||anyRunning()) return;
-    const ids=rows.filter(unresolved).map((a)=>a.id);if(!ids.length)throw new Error("当前范围没有未成功且未明确停用的账号。已中断账号可重新处理，邮箱验证账号也会检查。");
+    const ids=rows.filter(unresolved).map((a)=>a.id);if(!ids.length)throw new Error(rows.some(M.blockedEmail) ? "所选账号需要邮箱验证码，但未配置收码链接。已停止后台重试；请点行内“手动邮箱验证”，取得本次验证码后完成。" : "当前范围没有可后台处理的未完成账号。成功和明确停用结果保持不变。");
     const workers=requestedWorkers();
     if(workers!=="auto"&&workers>8&&!await confirmAction("确认使用较高并发",`本轮将处理 ${ids.length} 个账号，同时运行 ${M.effectiveWorkers(ids.length, workers)} 路，可能明显增加内存占用。提高并发不会消除网站验证。`,"按此速度开始"))return;
-    await act(async()=>{lastQueueKind="oauth";await request("/api/run",{ids,workers,mode:"background"});armRoundExport(ids);notice(`已开始处理 ${ids.length} 个账号；已成功和官网明确停用的账号已跳过；邮箱验证项会按实际登录结果显示。`);});
+    await act(async()=>{lastQueueKind="oauth";await request("/api/run",{ids,workers,mode:"background"});armRoundExport(ids);notice(`已开始处理 ${ids.length} 个账号；已成功和官网明确停用的账号已跳过；已知邮箱验证且未配置收码的项已跳过，请通过行内入口手动完成。`);});
   }
   async function runWebsiteChecks(rows = websiteRows()) {
     if (!ready() || anyRunning()) return;
-    if (!rows.length) throw new Error("当前范围没有可检查的账号，运行中的账号请等退出后再检查。");
+    rows = rows.filter((a) => !websiteBlocked(a));
+    if (!rows.length) throw new Error("当前范围没有可后台检查的账号。网页已确认需要邮箱验证码且未配置收码的账号，请使用“继续网页登录”手动完成；运行中账号请等待退出。");
     const workers = requestedWorkers();
     if (workers !== "auto" && workers > 8 && !await confirmAction("确认网页检查并发", `本轮检查 ${rows.length} 个账号，使用 ${M.effectiveWorkers(rows.length, workers)} 路独立浏览器；会占用较多内存。邮箱验证码和人机验证会单独记录，不会自动判停用。`, "开始网页检查")) return;
     await act(async () => { lastQueueKind="web"; await request("/api/web/run", {ids: rows.map((a) => a.id), workers}); notice(`已开始 ${rows.length} 个账号的 ChatGPT 网页后台检查；网站结果单独显示，不覆盖已有 Codex 授权或导出。`); });
@@ -306,7 +313,7 @@
     const a=account(detailId);if(!a)return;const r=M.remedy(a);text("detail-email",a.email);text("detail-badge",M.label(a));$("detail-badge").className="badge "+a.status;text("detail-plan",M.plan(a));text("detail-remedy-title",r.title);text("detail-remedy-text",r.text);text("detail-stage",a.stage||"没有额外阶段信息");text("detail-error",a.error||"没有错误");text("detail-code",a.error_code||"");text("detail-action",r.action);$("detail-action").hidden=r.kind==="detail";$("detail-action").disabled=!ready()||(anyRunning()&&["run","edit"].includes(r.kind));$("detail-edit").hidden=a.status==="success";$("detail-edit").disabled=!ready()||anyRunning();
     const web = M.webResult(websiteResult(a.id), a.email);
     text("detail-web-status", web.label); text("detail-web-message", M.webContext(a, websiteResult(a.id)) || websiteResult(a.id)?.message || "尚未检查 ChatGPT 网页，不能仅凭 Codex 结果推断网页可用性。");
-    $("detail-web-check").disabled = !ready() || anyRunning();
+    $("detail-web-check").disabled = !ready() || anyRunning() || websiteBlocked(a); $("detail-web-check").title = websiteBlocked(a) ? "网页已确认需要邮箱验证码且未配置收码，后台重试无法补齐；请使用继续网页登录。" : "独立检查网页版，不覆盖 Codex 结果";
     text("detail-web-open", websiteResult(a.id)?.window_open ? "查看登录窗口" : "继续网页登录"); $("detail-web-open").disabled = !canOpenWebsite(a.id); $("detail-web-open").title = webOpenTitle(a.id);
     text("detail-plan-name", M.plan(a));
     text("detail-plan-raw", Array.isArray(a.plan_raw) && a.plan_raw.length ? a.plan_raw.join(" / ") : "官方授权结果未返回可识别的套餐字段");
@@ -334,12 +341,13 @@
     if (anyRunning()) throw new Error("后台任务仍在退出，请稍等后再打开验证窗口。");
   }
   function openEdit(id) { if(anyRunning())throw new Error("先等待当前任务结束或停止任务，再修正资料。");const a=account(id);if(!a||a.status==="success")return;editId=id;text("edit-email",a.email);$("edit-password").value="";$("edit-totp").value="";text("edit-result","");renderControls();$("edit-dialog").showModal(); }
+  function revealExportPanel() { const opener=$("b-open-export"); if(opener)opener.click(); $("export-card").scrollIntoView({behavior:"smooth",block:"nearest"}); }
   async function perform(id,kind) {
     const a=account(id);if(!a)return;
     if(kind==="verify")return openVerify(id);
     if(kind==="edit")return openEdit(id);
     if(kind==="run")return runRows([a]);
-    if(kind==="export"){selected.clear();selected.add(id);$("export-scope-select").value="selected";renderRows(true);$("export-card").scrollIntoView({behavior:"smooth",block:"nearest"});return;}
+    if(kind==="export"){selected.clear();selected.add(id);$("export-scope-select").value="selected";renderRows(true);revealExportPanel();return;}
     return openDetail(id);
   }
   function renderTimeline(id,events) {$(id).replaceChildren(...events.slice().reverse().map((event)=>{const li=make("li");li.append(make("time",formatTime(event.at)),make("span",event.message));return li;}));if(!events.length)$(id).append(make("li","还没有这个账号的运行记录。"));}
@@ -377,13 +385,13 @@
   });}
   for(const filter of tabFilters)on("tab-"+filter,"click",()=>setFilter(filter));
   on("stat-all","click",()=>setFilter("all"));on("stat-ready","click",()=>setFilter("exportable"));on("stat-verify","click",()=>setFilter("verify"));on("stat-issues","click",()=>setFilter("issues"));
-  on("hero-action","click",()=>{if(heroKind==="import")openImport();else if(heroKind==="run")setFilter("recoverable");else if(heroKind==="verify")nextVerify();else if(heroKind==="verify-live"){const id=state.active_ids?.[0];if(id)openVerify(id);}else if(heroKind==="export")$("export-card").scrollIntoView({behavior:"smooth",block:"nearest"});else setFilter("issues");});
+  on("hero-action","click",()=>{if(heroKind==="import")openImport();else if(heroKind==="run")setFilter("recoverable");else if(heroKind==="verify")nextVerify();else if(heroKind==="verify-live"){const id=state.active_ids?.[0];if(id)openVerify(id);}else if(heroKind==="export")revealExportPanel();else setFilter("issues");});
   on("filter","change",()=>{page=1;renderRows(true);});on("sort","change",()=>{page=1;renderRows(true);});on("search","input",()=>{page=1;renderRows(true);});
   on("clear-search","click",()=>{$("search").value="";page=1;renderRows(true);$("search").focus();});
   on("empty-action","click",()=>{if(!state?.accounts.length)openImport();else{$("search").value="";setFilter("all");}});
   on("select-all","change",()=>{for(const a of pageRows())$("select-all").checked?selected.add(a.id):selected.delete(a.id);renderRows(true);});
   const selectFiltered=()=>{for(const a of filtered())selected.add(a.id);renderRows(true);};on("select-filtered","click",selectFiltered);on("select-filtered-more","click",selectFiltered);
-  on("clear-selection","click",()=>{selected.clear();renderRows(true);});on("clear-selection-more","click",()=>{selected.clear();renderRows(true);notice("已取消全部勾选，没有删除账号。");});on("selection-export","click",()=>{$("export-scope-select").value="selected";renderControls();$("export-card").scrollIntoView({behavior:"smooth",block:"nearest"});});
+  on("clear-selection","click",()=>{selected.clear();renderRows(true);});on("clear-selection-more","click",()=>{selected.clear();renderRows(true);notice("已取消全部勾选，没有删除账号。");});on("selection-export","click",()=>{$("export-scope-select").value="selected";renderControls();revealExportPanel();});
   on("prev-page","click",()=>{page--;renderRows(true);$("table-scroll").scrollTop=0;});on("next-page","click",()=>{page++;renderRows(true);$("table-scroll").scrollTop=0;});on("page-size","change",()=>{page=1;renderRows(true);});
   on("export-scope-select","change",renderControls);on("export-format","change",renderControls);on("download-btn","click",()=>exportArtifact(false));on("copy-btn","click",()=>exportArtifact(true));
   on("run-btn","click",()=>runRows(processingRows()));on("web-check-btn","click",()=>runWebsiteChecks());on("detail-web-check","click",()=>{const a=account(detailId); if(a) return runWebsiteChecks([a]);});on("detail-web-open","click",()=>openWebsiteWindow(detailId));
@@ -424,3 +432,29 @@
   renderControls();poll();
 })();
 
+
+
+/* B_WORKBENCH_PRESENTATION_ENTRY: load layout assets only after original app initialization. */
+;(() => {
+ try {
+  if(!document.head||document.getElementById('b-workbench-style'))return;
+  const link=document.createElement('link');link.id='b-workbench-style';link.rel='stylesheet';
+  link.href='/static/workbench-b.css?v=verification-state-ux-1';
+  link.addEventListener('load',()=>{
+   if(document.getElementById('b-workbench-script'))return;
+   const script=document.createElement('script');script.id='b-workbench-script';
+   script.src='/static/workbench-b.js?v=verification-state-ux-1';script.async=true;
+   script.addEventListener('load',()=>{
+    if(document.getElementById('b-color-script'))return;
+    const color=document.createElement('script');color.id='b-color-script';
+    color.src='/static/workbench-color.js?v=verification-state-ux-1';color.async=true;document.head.appendChild(color);
+    if(!document.getElementById('b-liquid-script')){
+     const glass=document.createElement('script');glass.id='b-liquid-script';
+     glass.src='/static/workbench-glass.js?v=verification-state-ux-1';glass.async=true;document.head.appendChild(glass);
+    }
+   },{once:true});
+   document.head.appendChild(script);
+  },{once:true});
+  document.head.appendChild(link);
+ }catch(_){}
+})();
