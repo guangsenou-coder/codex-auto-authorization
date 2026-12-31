@@ -215,27 +215,47 @@ def normalize_tokens(tokens, expected_email):
 
 
 def exchange_code(code, verifier, email, proxy_url=None, timeout=30):
+    """Exchange the one-time code with bounded retries on transient network errors.
+
+    Retries reuse the same PKCE verifier, redirect_uri and proxy exit (same IP),
+    never mutate credentials, and never retry definitive 4xx rejections.
+    """
     import requests
-    try:
-        with requests.Session() as session:
-            session.trust_env = False
-            if proxy_url:
-                session.proxies.update({'https': proxy_url})
-            response = session.post(ISSUER + '/oauth/token', data={
-                'grant_type': 'authorization_code', 'client_id': CLIENT_ID,
-                'code': code, 'redirect_uri': REDIRECT_URI, 'code_verifier': verifier,
-            }, timeout=timeout, allow_redirects=False, verify=True)
-            if response.status_code != 200:
-                # Only the numeric status is safe diagnostic data. Never append
-                # response text, headers, request URL, OAuth code or tokens.
-                status = int(response.status_code)
-                raise AuthorizationError(f'官方令牌交换未成功（HTTP {status}），请重新授权。', 'token_exchange_failed')
-            tokens = response.json()
-    except AuthorizationError:
-        raise
-    except Exception:
-        raise AuthorizationError('令牌交换连接失败或响应无效；未保存任何令牌。', 'token_exchange_failed') from None
-    return normalize_tokens(tokens, email)
+    max_attempts = 5
+    last_error = None
+    with requests.Session() as session:
+        session.trust_env = False
+        if proxy_url:
+            session.proxies.update({'https': proxy_url})
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = session.post(ISSUER + '/oauth/token', data={
+                    'grant_type': 'authorization_code', 'client_id': CLIENT_ID,
+                    'code': code, 'redirect_uri': REDIRECT_URI, 'code_verifier': verifier,
+                }, timeout=timeout, allow_redirects=False, verify=True)
+                if response.status_code != 200:
+                    status = int(response.status_code)
+                    if status in (502, 503, 504) and attempt < max_attempts:
+                        last_error = AuthorizationError('令牌交换网关暂时不可用，正在重试。', 'token_exchange_failed')
+                        time.sleep(min(2.0, attempt))
+                        continue
+                    raise AuthorizationError(f'官方令牌交换未成功（HTTP {status}），请重新授权。', 'token_exchange_failed')
+                try:
+                    tokens = response.json()
+                except Exception:
+                    raise AuthorizationError('令牌交换响应格式无效；未保存任何令牌。', 'token_exchange_failed') from None
+                return normalize_tokens(tokens, email)
+            except AuthorizationError as err:
+                if getattr(err, 'code', '') == 'invalid_token_response' or str(err).startswith('官方令牌交换未成功（HTTP '):
+                    raise
+                last_error = err
+                if attempt < max_attempts:
+                    time.sleep(min(2.0, attempt))
+            except Exception:
+                last_error = AuthorizationError('令牌交换连接失败或响应无效；未保存任何令牌。', 'token_exchange_failed')
+                if attempt < max_attempts:
+                    time.sleep(min(2.0, attempt))
+    raise last_error or AuthorizationError('令牌交换连接失败或响应无效；未保存任何令牌。', 'token_exchange_failed')
 
 
 def _visible(page, selector):
@@ -289,6 +309,13 @@ EMAIL_ALTERNATIVE = re.compile(
     r'(?:try|use|choose|select|other|another).*?(?:way|method|option|verification)|'
     r'(?:其他|另一|其它).{0,8}(?:方式|方法|验证)', re.I,
 )
+PUSH_EMAIL_OPTION = re.compile(
+    r'^(?:(?:try|use|via|continue\s+with)\s+e-?mail(?:\s+(?:instead|address))?|e-?mail)$|'
+    r'^(?:试试|尝试|尝试使用|使用|通过|改用|用)?(?:电子邮件|电子邮箱|邮箱)(?:验证|接收验证码|收验证码|登录|继续)?$',
+    re.I,
+)
+PUSH_EMAIL_TRANSITION_SECONDS = 8
+PUSH_EMAIL_MAX_TRIES = 3
 FACTOR_CHOICE_TRANSITION_SECONDS = 4
 PASSWORD_CHOICE = re.compile(
     r'^(?:(?:use|enter)(?:\s+(?:your|a))?\s+password(?:\s+instead)?|'
@@ -449,6 +476,93 @@ def _choose_authenticator_option(page, text, attempts):
     return True
 
 
+def _is_push_auth_page(page, text=''):
+    """Official push-approval page ('open ChatGPT on ...' offering '试试电子邮件')."""
+    if not is_secret_origin(page.url):
+        return False
+    try:
+        path = (urlsplit(page.url).path or '').lower()
+    except Exception:
+        path = ''
+    if '/push-auth' in path:
+        return True
+    compact = re.sub(r'\s+', '', _normalized_text(text or ''))
+    if not compact:
+        return False
+    return (
+        ('批准此请求后即可继续' in compact and 'chatgpt' in compact)
+        or ('approve this request' in compact and 'chatgpt' in compact)
+        or ('重新发送提示' in compact and ('上打开' in compact or 'chatgpt' in compact))
+        or ('resend prompt' in compact and 'chatgpt' in compact)
+    )
+
+
+def _push_email_tries(attempts):
+    out = []
+    for item in attempts:
+        if isinstance(item, str) and item.startswith('push_email_try_at:'):
+            try:
+                out.append(float(item.split(':', 1)[1]))
+            except ValueError:
+                pass
+    return out
+
+
+def _choose_push_email_option(page, text, account, attempts, cancel_event=None, on_status=None, manual_wait=False):
+    """Switch an official push-approval screen to email verification.
+
+    Never clicks resend-prompt and never guesses buttons. Bounded retries keep
+    the loop from hammering a page that does not advance. Returns None when the
+    current page is not a push-auth screen, otherwise a normal step action.
+    """
+    if not _is_push_auth_page(page, text):
+        return None
+    if _visible(page, 'input[type="password"], input[autocomplete="one-time-code"], '
+                     'input[name="code"], input[name="otp"], input[inputmode="numeric"]') is not None:
+        # SPA transition can keep /push-auth URL while mounting an OTP field:
+        # hand back to normal factor detection instead of forcing manual mode.
+        return None
+    if not (account.get('mail_code_url') or manual_wait):
+        return 'manual'
+    tries = _push_email_tries(attempts)
+    now = time.monotonic()
+    if tries and now - max(tries) < PUSH_EMAIL_TRANSITION_SECONDS:
+        return 'factor_pending'
+    if len(tries) >= PUSH_EMAIL_MAX_TRIES:
+        return 'manual'
+    candidates = []
+    try:
+        for item in page.locator('button, a, [role="button"]').all():
+            try:
+                if not item.is_visible() or not item.is_enabled():
+                    continue
+                labels = (
+                    item.inner_text() or '',
+                    item.get_attribute('aria-label') or '',
+                    item.get_attribute('title') or '',
+                )
+                if any(PUSH_EMAIL_OPTION.fullmatch(_normalized_text(x)) for x in labels if x and x.strip()):
+                    candidates.append(item)
+            except Exception:
+                continue
+    except Exception:
+        candidates = []
+    if len(candidates) != 1:
+        return 'factor_pending' if tries else 'manual'
+    _raise_if_cancelled(cancel_event)
+    try:
+        candidates[0].click(timeout=2500)
+    except Exception:
+        return 'waiting'
+    _raise_if_cancelled(cancel_event)
+    stamp = time.monotonic()
+    attempts.add('push_email_choice')
+    attempts.add('push_email_try_at:' + str(stamp))
+    attempts.add('factor_navigation_at:' + str(stamp))
+    _progress(on_status, attempts, 'push_email', '检测到设备推送批准页，已自动点击「试试电子邮件」，改用邮箱验证码。')
+    return 'factor_pending'
+
+
 def _page_diagnostic(page, attempts):
     """Only finite categories/counts/booleans, never DOM strings or values."""
     result = {
@@ -570,44 +684,69 @@ def _verification_gate(page):
 
 
 def _navigate_login(page, url, deadline, manual_wait=False, cancel_event=None):
-    _raise_if_cancelled(cancel_event)
-    try:
-        # Commit returns before slow page resources finish. Pump DOM readiness in
-        # short slices, so Stop is not stuck behind a 30-second load-state wait.
-        response = page.goto(url, wait_until='commit',
-                             timeout=max(1, min(30000, int((deadline - time.monotonic()) * 1000))))
+    """Navigate to OAuth login with bounded refresh retries on transient proxy drops.
+
+    Re-navigating the exact same authorize URL (same state and PKCE challenge)
+    behaves like a normal user browser refresh and does not start a new state.
+    """
+    last_error = None
+    max_attempts = 4
+    for attempt in range(1, max_attempts + 1):
         _raise_if_cancelled(cancel_event)
-        load_deadline = min(deadline, time.monotonic() + 30)
-        while True:
+        try:
+            # Commit returns before slow page resources finish. Pump DOM readiness in
+            # short slices, so Stop is not stuck behind a 30-second load-state wait.
+            response = page.goto(url, wait_until='commit',
+                                 timeout=max(1, min(30000, int((deadline - time.monotonic()) * 1000))))
             _raise_if_cancelled(cancel_event)
-            remaining = load_deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError()
-            try:
-                page.wait_for_load_state('domcontentloaded', timeout=max(1, min(1000, int(remaining * 1000))))
-                break
-            except Exception as error:
+            load_deadline = min(deadline, time.monotonic() + 30)
+            while True:
                 _raise_if_cancelled(cancel_event)
-                if type(error).__name__ != 'TimeoutError':
-                    raise
-        _raise_if_cancelled(cancel_event)
-    except AuthorizationError:
-        raise
-    except Exception as error:
-        _raise_if_cancelled(cancel_event)
-        # Never forward Playwright exception strings: they include full URLs.
+                remaining = load_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                try:
+                    page.wait_for_load_state('domcontentloaded', timeout=max(1, min(1000, int(remaining * 1000))))
+                    break
+                except Exception as error:
+                    _raise_if_cancelled(cancel_event)
+                    if type(error).__name__ != 'TimeoutError':
+                        raise
+            _raise_if_cancelled(cancel_event)
+        except AuthorizationError:
+            raise
+        except Exception as error:
+            _raise_if_cancelled(cancel_event)
+            # Never forward Playwright exception strings: they include full URLs.
+            if _verification_gate(page):
+                if manual_wait:
+                    return
+                raise AuthorizationError(VERIFICATION_MESSAGE, 'browser_verification_required') from None
+            last_error = error
+            if attempt < max_attempts and time.monotonic() < deadline - 5:
+                # Transient proxy/network drop: retry once the page is about:blank
+                # or even after an error page (error page is not a loaded form).
+                if cancel_event is not None:
+                    cancel_event.wait(min(2.0, attempt))
+                else:
+                    time.sleep(min(2.0, attempt))
+                continue
+            kind = '超时' if type(error).__name__ == 'TimeoutError' else '网络或浏览器错误'
+            raise AuthorizationError('登录页导航失败（' + kind + '），尚未完成登录。', 'navigation_failed') from None
         if _verification_gate(page):
             if manual_wait:
                 return
-            raise AuthorizationError(VERIFICATION_MESSAGE, 'browser_verification_required') from None
-        kind = '超时' if type(error).__name__ == 'TimeoutError' else '网络或浏览器错误'
-        raise AuthorizationError('登录页导航失败（' + kind + '），尚未完成登录。', 'navigation_failed') from None
-    if _verification_gate(page):
-        if manual_wait:
-            return
-        raise AuthorizationError(VERIFICATION_MESSAGE, 'browser_verification_required')
-    if response is not None and not 200 <= response.status < 300:
-        raise AuthorizationError(f'登录页导航失败（HTTP {int(response.status)}），尚未完成登录。', 'navigation_failed')
+            raise AuthorizationError(VERIFICATION_MESSAGE, 'browser_verification_required')
+        if response is not None and not 200 <= response.status < 300:
+            status = int(response.status)
+            if status in (502, 503, 504) and attempt < max_attempts and time.monotonic() < deadline - 5:
+                if cancel_event is not None:
+                    cancel_event.wait(1.0)
+                else:
+                    time.sleep(1.0)
+                continue
+            raise AuthorizationError(f'登录页导航失败（HTTP {status}），尚未完成登录。', 'navigation_failed')
+        return
 
 
 def _is_create_password_page(page, text):
@@ -716,7 +855,23 @@ def _click_password_submit(page, password, cancel_event):
     _submit(password, cancel_event)
 
 
-def _automate_step(page, account, attempts, on_status=None, cancel_event=None, deadline=None):
+def _is_openai_error_page(page, text):
+    """Official 'Oops / 糟糕，出错了' error page. Pure string check, no extra DOM calls."""
+    url = page.url if isinstance(page.url, str) else ''
+    if not is_secret_origin(url):
+        return False
+    try:
+        path = (urlsplit(url).path or '').lower()
+    except Exception:
+        path = ''
+    if path == '/error' or path.startswith('/error/'):
+        return True
+    compact = re.sub(r'\s+', '', text or '')
+    return ('糟糕，出错了' in compact or 'oops!somethingwentwrong' in compact
+            or 'oops,somethingwentwrong' in compact)
+
+
+def _automate_step(page, account, attempts, on_status=None, cancel_event=None, deadline=None, manual_wait=False):
     """Return a fixed status, never DOM text or exception details."""
     _raise_if_cancelled(cancel_event)
     if not is_secret_origin(page.url):
@@ -763,6 +918,9 @@ def _automate_step(page, account, attempts, on_status=None, cancel_event=None, d
             _record_password_submit(attempts)
             _progress(on_status, attempts, 'password_resubmit', '密码表单仍未推进，已补点一次提交按钮（上限两次）。')
         return 'waiting'
+    push_action = _choose_push_email_option(page, text, account, attempts, cancel_event, on_status, manual_wait=manual_wait)
+    if push_action is not None:
+        return push_action
     if _choose_password_option(page, attempts, cancel_event):
         _progress(on_status, attempts, 'password_choice', '已选择官网提供的密码登录方式。')
         return 'factor_pending'
@@ -829,6 +987,8 @@ def _automate_step(page, account, attempts, on_status=None, cancel_event=None, d
         return 'waiting'
     if any(x in text for x in ('single sign-on', 'sign in with google', 'sign in with microsoft', '单点登录', '使用 google', '使用 microsoft')):
         return 'sso_required'
+    if _is_openai_error_page(page, text):
+        return 'oauth_error_page'
     return 'manual'  # Unknown page receives a bounded transition grace period.
 
 
@@ -876,6 +1036,15 @@ def _prepare_mail_code_session(account, cancel_event, deadline):
         return None
 
 
+def _is_email_otp_target(page, text, attempts):
+    """Email factor check; post-push pages may use a neutral heading with a code box."""
+    factor = _observed_factor(page, text)
+    if factor == 'email':
+        return True
+    # Never send mailbox codes to authenticator or SMS pages, even after push click.
+    return factor == 'other' and 'push_email_choice' in attempts
+
+
 def _email_code_action(page, account, attempts, mail_source, cancel_event, deadline, on_stage=None):
     """Submit at most one fresh mailbox code, only on an explicit email factor.
 
@@ -899,7 +1068,7 @@ def _email_code_action(page, account, attempts, mail_source, cancel_event, deadl
     if 'email_code_attempted' in attempts:
         return 'manual'
     text = _normalized_text(page.locator('body').inner_text(timeout=1000))
-    if _observed_factor(page, text) != 'email':
+    if not _is_email_otp_target(page, text, attempts):
         return 'manual'
     selector = 'input[autocomplete="one-time-code"],input[name="code"],input[name="otp"],input[inputmode="numeric"]'
     otp = _visible(page, selector)
@@ -924,7 +1093,7 @@ def _email_code_action(page, account, attempts, mail_source, cancel_event, deadl
     if not is_secret_origin(page.url):
         return 'manual'
     text = _normalized_text(page.locator('body').inner_text(timeout=1000))
-    if _observed_factor(page, text) != 'email':
+    if not _is_email_otp_target(page, text, attempts):
         return 'manual'
     otp = _visible(page, selector)
     if otp is None:
@@ -945,11 +1114,12 @@ EMAIL_POLL_COOLDOWN_SECONDS = 8
 def _wait_for_callback(page, browser, callback, account, on_status, cancel_event,
                        deadline, manual_wait=False, idle_seconds=20, window_guard=None,
                        factor_grace_seconds=10, password_transition_seconds=35,
-                       mail_code_session=None):
+                       mail_code_session=None, start_url=None):
     attempts, fingerprint, idle_since = set(), None, time.monotonic()
     last_manual = None
     factor_since = None
     email_poll_rounds, email_next_poll_at = 0, 0.0
+    error_restarts, last_error_restart_at = 0, 0.0
 
     def ended(message, code, diagnostic=None):
         # Ending an operation does not erase a factor actually observed in this
@@ -975,7 +1145,25 @@ def _wait_for_callback(page, browser, callback, account, on_status, cancel_event
             if current != fingerprint:
                 fingerprint, idle_since = current, now
             before = len(attempts)
-            action = _automate_step(page, account, attempts, on_status, cancel_event, deadline)
+            action = _automate_step(page, account, attempts, on_status, cancel_event, deadline, manual_wait)
+            if action == 'oauth_error_page' and start_url and is_secret_origin(start_url):
+                if error_restarts < 2 and now - last_error_restart_at >= 5:
+                    error_restarts += 1
+                    last_error_restart_at = now
+                    attempts.add('oauth_error_restart:' + str(error_restarts))
+                    on_status('running', f'官网返回临时错误页，正在自动重新打开登录页（第 {error_restarts}/2 次重试）…')
+                    try:
+                        page.goto(start_url, wait_until='commit', timeout=max(1, min(15000, int((deadline - now) * 1000))))
+                    except AuthorizationError:
+                        raise
+                    except Exception:
+                        pass
+                    idle_since = time.monotonic()
+                    page.wait_for_timeout(200)
+                    continue
+                raise AuthorizationError(
+                    '官网持续返回临时错误页（可能短时登录尝试过多），请稍后再试。',
+                    'page_unrecognized', _page_diagnostic(page, attempts))
             if action == 'email_otp_required' and mail_code_session is not None:
                 now_poll = time.monotonic()
 
@@ -1163,7 +1351,7 @@ def authorize_account(account, on_status, cancel_event, *, timeout_seconds=180,
             options = {'channel': 'msedge' if browser_channel == 'edge' else browser_channel,
                        'headless': headless,
                        'args': ['--incognito', '--disable-extensions', '--no-first-run',
-                                '--no-default-browser-check', '--disable-sync']}
+                                '--no-default-browser-check', '--disable-sync', '--disable-quic']}
             if background_window:
                 options['args'].append('--window-position=-32000,-32000')
             if proxy:
@@ -1187,12 +1375,13 @@ def authorize_account(account, on_status, cancel_event, *, timeout_seconds=180,
                     window_guard.hide_now()
                     window_guard.check()
                 page.set_default_timeout(2500)
-                _navigate_login(page, build_authorization_url(state, challenge, account['email']), deadline,
+                login_url = build_authorization_url(state, challenge, account['email'])
+                _navigate_login(page, login_url, deadline,
                                 manual_wait=manual_wait, cancel_event=cancel_event)
                 attempts = set()
                 _wait_for_callback(page, browser, callback, account, on_status,
                                    cancel_event, deadline, manual_wait, window_guard=window_guard,
-                                   mail_code_session=mail_source)
+                                   mail_code_session=mail_source, start_url=login_url)
                 if cancel_event.is_set():
                     raise AuthorizationError('授权已取消。', 'cancelled')
                 if callback.failed or not callback.code:

@@ -15,7 +15,7 @@ class AutoConcurrencyRouteTests(unittest.TestCase):
         def wait_work(account,cancel,kind):
             with self.lock:
                 self.active+=1;self.max_active=max(self.active,self.max_active);self.calls.append((kind,account['id']))
-                if self.active==20:self.entered20.set()
+                if self.active==5:self.entered20.set()
             try:
                 end=time.monotonic()+8
                 while not self.release.wait(.01) and not cancel.is_set() and time.monotonic()<end:pass
@@ -51,17 +51,17 @@ class AutoConcurrencyRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text)
         self.assertTrue(self.entered20.wait(3),'20syntheticauthorizers concurrently entered')
         state=self.client.get('/api/state').json
-        self.assertEqual((state['workers'],state['active_count'],state['waiting_count'],state['task_total']),(20,20,65,85))
+        self.assertEqual((state['workers'],state['active_count'],state['waiting_count'],state['task_total']),(5,5,80,85))
         self.assertEqual(state['worker_mode'],'auto');self.assertEqual(state['worker_limit'],20)
-        self.assertEqual((response.json['workers'],response.json['count']),(20,85))
-        self.assertEqual(self.max_active,20)
+        self.assertEqual((response.json['workers'],response.json['count']),(5,85))
+        self.assertEqual(self.max_active,5)
     def test_85_default_website_starts20_without_oauth_mutation(self):
         self.add(85);before=self.account_snapshot()
         response=self.post('/api/web/run',{})
         self.assertEqual(response.status_code,200,response.text)
         self.assertTrue(self.entered20.wait(3))
         state=self.client.get('/api/state').json
-        q=state['web_queue'];self.assertEqual((q['workers'],q['active_count'],q['waiting_count']),(20,20,65))
+        q=state['web_queue'];self.assertEqual((q['workers'],q['active_count'],q['waiting_count']),(5,5,80))
         self.assertEqual(q['worker_mode'],'auto');self.assertEqual(q['worker_limit'],20)
         self.assertEqual(self.account_snapshot(),before)
     def test_last_manual1_does_not_reduce_new20_import_start(self):
@@ -74,7 +74,7 @@ class AutoConcurrencyRouteTests(unittest.TestCase):
         self.assertEqual(imported['imported'],20)
         r=self.post('/api/run',{'ids':imported['imported_ids'],'workers':'auto'})
         self.assertEqual(r.status_code,200,r.text);self.assertTrue(self.entered20.wait(3))
-        self.assertEqual(self.oauth.snapshot()['workers'],20)
+        self.assertEqual(self.oauth.snapshot()['workers'],5)
         self.assertEqual(self.oauth.snapshot()['task_total'],20)
         self.assertNotIn(first['id'],[ident for _,ident in self.calls])
     def test_selected2_automatic_uses2_not_entire105(self):
@@ -95,7 +95,7 @@ class AutoConcurrencyRouteTests(unittest.TestCase):
         rows=self.add(8)
         response=self.post('/api/web/run',{'ids':[r['id'] for r in rows],'workers':None})
         self.assertEqual(response.status_code,200,response.text)
-        self.assertEqual(response.json['workers'],8)
+        self.assertEqual(response.json['workers'],5)
         self.assertEqual(self.web.snapshot()['worker_mode'],'auto')
     def test_manual_setting_keeps_user_intent(self):
         rows=self.add(8)

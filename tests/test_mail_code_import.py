@@ -92,8 +92,12 @@ class FourFieldImportTests(unittest.TestCase):
         self.assertNotIn('mail_code_url',records[0])
 
     def test_bad_link_errors_are_static_and_keep_good_neighbor(self):
-        for invalid in ('http://hub.norelvia.com/mailcode/c/SYNTHETIC_TOKEN',
-                        'https://127.0.0.1/mailcode/c/SYNTHETIC_TOKEN',
+        # http:// public mail links are auto-upgraded to https:// on import
+        recs_http, errs_http = parse_accounts('auto@example.test----pwd--------http://hub.norelvia.com/mailcode/c/SYNTHETIC_TOKEN')
+        self.assertEqual(len(recs_http), 1)
+        self.assertEqual(errs_http, [])
+        self.assertEqual(recs_http[0]['mail_code_url'], 'https://hub.norelvia.com/mailcode/c/SYNTHETIC_TOKEN')
+        for invalid in ('https://127.0.0.1/mailcode/c/SYNTHETIC_TOKEN',
                         'https://hub.norelvia.com.evil.test/mailcode/c/SYNTHETIC_TOKEN',
                         'https://user:password@hub.norelvia.com/mailcode/c/SYNTHETIC_TOKEN',
                         URL+'#SYNTHETIC_PRIVATE'):

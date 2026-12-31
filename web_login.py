@@ -362,7 +362,7 @@ def _step(page, account, evidence, attempts, on_status, cancel_event, deadline):
             if _fill_email_entry(page, account, attempts, on_status, cancel_event):
                 return 'waiting'
         fields = page.locator(EMAIL_SELECTOR+',input[type="password"],input[autocomplete="one-time-code"],input[name="code"],input[name="otp"],input[inputmode="numeric"]').all()
-        if any(field.is_visible() for field in fields):
+        if any(field.is_visible() for field in fields) or (account.get('mail_code_url') and auth._is_push_auth_page(page, text)):
             if any(x.is_visible() for x in page.locator('input[type="password"]').all()):
                 _stage(on_status, 'password_entry')
                 # If the password form also repeats an explicit email field,
@@ -534,7 +534,7 @@ def check_web_account(account, on_status, cancel_event, *, timeout_seconds=120,
         from playwright.sync_api import sync_playwright
         options = {'channel': 'msedge' if browser_channel == 'edge' else browser_channel,
                    'headless': False, 'args': ['--incognito', '--disable-extensions', '--no-first-run',
-                   '--no-default-browser-check', '--disable-sync']}
+                   '--no-default-browser-check', '--disable-sync', '--disable-quic']}
         if background_window:
             options['args'].append('--window-position=-32000,-32000')
         if proxy_url:

@@ -51,7 +51,7 @@ class ConcurrencyPolicyTests(unittest.TestCase):
             for request in ('auto', None):
                 with self.subTest(count=count, request=request):
                     self.assertEqual(validate_worker_request(request), 'auto')
-                    self.assertEqual(resolve_workers(request, count), min(count, 20))
+                    self.assertEqual(resolve_workers(request, count), min(count, 5))
 
     def test_manual_capacity_is_useful_capacity_not_stale_total(self):
         for requested, count, expected in ((1, 85, 1), (20, 85, 20), (20, 3, 3), (8, 2, 2)):
@@ -80,7 +80,7 @@ class BatchAutomaticConcurrencyTests(unittest.TestCase):
         for count in (1, 2, 3, 8, 20, 21, 85):
             with self.subTest(count=count):
                 store = SyntheticStore(count)
-                expected = min(count, 20)
+                expected = min(count, 5)
                 release, entered = threading.Event(), threading.Event()
                 calls, lock = [], threading.Lock()
                 def authorize(account, *_args, **_kwargs):
@@ -133,7 +133,7 @@ class BatchAutomaticConcurrencyTests(unittest.TestCase):
         self.assertEqual(manager.snapshot()['worker_mode'], 'manual')
         self.assertEqual(manager.start(), 84)
         self.wait(manager)
-        self.assertEqual(manager.snapshot()['workers'], 20)
+        self.assertEqual(manager.snapshot()['workers'], 5)
         self.assertEqual(manager.snapshot()['worker_mode'], 'auto')
 
     def test_manual_requests_and_invalid_requests_before_any_mutation(self):

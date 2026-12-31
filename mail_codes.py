@@ -10,8 +10,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import html as _html
+import http.client
 import ipaddress
 import socket
+import ssl
 import json
 import math
 import re
@@ -19,6 +21,8 @@ import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 import os
+import struct
+import subprocess
 import threading
 from collections import deque
 
@@ -29,6 +33,164 @@ MAIL_HOST = 'hub.norelvia.com'
 ICMAIL_HOST = 'icmail.jipwo.com'
 ANTS_HOST = 'mail.antsgo.xyz'
 WD_HOST = 'api.wdmail.top'
+# Local proxy TUN fake-IP DNS (198.18.0.0/15) or unstable proxy exits can drop
+# TLS to api.wdmail.top. For real network sessions we pin the resolved public
+# origin IPs directly (no HTTP proxy, no fake-IP lookup) while still verifying
+# the real hostname certificate over SNI, and rotate IPs on transient resets.
+_WDMAIL_FALLBACK_IPS = ('172.67.219.88', '104.21.51.26')
+_WDMAIL_DOH_IPS = ('223.5.5.5', '120.53.53.53')
+_WDMAIL_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+_WDMAIL_IP_CACHE = {'ips': [], 'at': 0.0}
+_WDMAIL_IP_LOCK = threading.Lock()
+
+
+_NIC_CACHE = {'info': None, 'at': 0.0}
+_NIC_LOCK = threading.Lock()
+IP_UNICAST_IF = 31  # Windows IP_UNICAST_IF socket option
+
+
+def _physical_outbound_iface(force=False):
+    """Find physical default-gateway NIC (ifIndex, IPv4) so we can bypass TUN adapters.
+
+    Only used on Windows to keep local mailbox fetching off unstable proxy nodes;
+    falls back to None when unavailable (caller uses normal socket routing).
+    """
+    if os.name != 'nt':
+        return None
+    now = time.monotonic()
+    with _NIC_LOCK:
+        if not force and _NIC_CACHE['info'] and now - float(_NIC_CACHE['at'] or 0) < 600:
+            return _NIC_CACHE['info']
+    info = None
+    ps_cmd = (
+        "$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.NextHop -and $_.NextHop -notlike '198.18.*' -and $_.NextHop -ne '10.0.0.0' "
+        "-and $_.InterfaceAlias -notmatch 'Meta|TUN|TAP|Wintun|WireGuard|Tailscale|Loopback' } | "
+        "Sort-Object RouteMetric,InterfaceMetric | Select-Object -First 1; "
+        "if ($r) { $a = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1; "
+        "if ($a) { @{ifIndex=[int]$r.InterfaceIndex; ip=$a.IPAddress} | ConvertTo-Json -Compress } }"
+    )
+    try:
+        out = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', ps_cmd],
+            capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            data = json.loads(out.stdout.strip())
+            idx = int(data['ifIndex'])
+            ip = str(data['ip'])
+            ipaddress.IPv4Address(ip)
+            info = (idx, ip)
+    except Exception:
+        info = None
+    with _NIC_LOCK:
+        _NIC_CACHE['info'] = info
+        _NIC_CACHE['at'] = time.monotonic()
+    return info
+
+
+class _FixedIPHTTPSConnection(http.client.HTTPSConnection):
+    """Direct HTTPS to a pinned public IP with verified SNI/hostname TLS."""
+
+    def __init__(self, connect_ip, server_hostname, timeout=8, iface_info=None):
+        super().__init__(server_hostname, port=443, timeout=timeout, context=ssl.create_default_context())
+        self._connect_ip = connect_ip
+        self._sni_host = server_hostname
+        self._iface_info = iface_info
+
+    def connect(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if self._iface_info is not None:
+                if_index, bind_ip = self._iface_info
+                sock.setsockopt(socket.IPPROTO_IP, IP_UNICAST_IF, struct.pack('!I', int(if_index)))
+                if bind_ip:
+                    sock.bind((bind_ip, 0))
+            sock.settimeout(self.timeout)
+            sock.connect((self._connect_ip, self.port))
+            ctx = getattr(self, '_context', None) or ssl.create_default_context()
+            self.sock = ctx.wrap_socket(sock, server_hostname=self._sni_host)
+        except Exception:
+            sock.close()
+            raise
+
+
+def _fixed_ip_https_get(host, path, ip, timeout, accept, max_bytes, iface_info=None):
+    """One verified direct HTTPS GET. Returns (status, lower_headers, body) or raises."""
+    if iface_info is None and host == WD_HOST:
+        iface_info = _physical_outbound_iface()
+    conn = _FixedIPHTTPSConnection(ip, host, timeout=timeout, iface_info=iface_info)
+    try:
+        conn.request('GET', path, headers={
+            'Host': host,
+            'Accept': accept,
+            'User-Agent': _WDMAIL_UA,
+            'Cache-Control': 'no-cache',
+            'Connection': 'close',
+        })
+        resp = conn.getresponse()
+        status = int(resp.status)
+        headers = {str(k).lower(): str(v) for k, v in resp.getheaders()}
+        body = resp.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise ValueError('response too large')
+        return status, headers, body
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _valid_public_ip(value):
+    try:
+        ip = ipaddress.ip_address(str(value).strip())
+    except (ValueError, TypeError):
+        return None
+    if not ip.is_global:
+        return None
+    if any(ip in net for net in _FAKE_IP_NETWORKS):
+        return None
+    return str(ip)
+
+
+def _wdmail_resolve_real_ips(deadline_monotonic, force=False):
+    """Resolve api.wdmail.top real A records via direct DoH (bypassing fake-IP DNS)."""
+    now = time.monotonic()
+    with _WDMAIL_IP_LOCK:
+        cached = list(_WDMAIL_IP_CACHE['ips'] or [])
+        fresh = (not force) and cached and now - float(_WDMAIL_IP_CACHE['at'] or 0) < 600
+    if fresh:
+        return cached
+    iface_info = _physical_outbound_iface(force=force)
+    found = []
+    for doh_ip in _WDMAIL_DOH_IPS:
+        if deadline_monotonic is not None and deadline_monotonic - time.monotonic() < 2:
+            break
+        timeout = max(1.0, min(3.5, (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else 3.5))
+        try:
+            status, _hdrs, body = _fixed_ip_https_get(
+                'dns.alidns.com', '/resolve?name=api.wdmail.top&type=A', doh_ip,
+                timeout=timeout, accept='application/dns-json', max_bytes=65536, iface_info=iface_info)
+            if status != 200:
+                continue
+            payload = json.loads(body.decode('utf-8-sig'))
+            for ans in payload.get('Answer') or []:
+                if isinstance(ans, dict) and ans.get('type') == 1:
+                    ip = _valid_public_ip(ans.get('data'))
+                    if ip and ip not in found:
+                        found.append(ip)
+        except Exception:
+            continue
+    if not found:
+        found = [ip for ip in (_valid_public_ip(v) for v in _WDMAIL_FALLBACK_IPS) if ip]
+    with _WDMAIL_IP_LOCK:
+        _WDMAIL_IP_CACHE['ips'] = list(found)
+        _WDMAIL_IP_CACHE['at'] = time.monotonic()
+    return found
 _ICMAIL_QUERY = re.compile(r'token=icm_[A-Za-z0-9_-]{16,256}')
 _ICMAIL_TOKEN_FULL = re.compile(r'icm_[A-Za-z0-9_-]{16,256}')
 _ICMAIL_CURSOR = re.compile(r'[0-9A-Za-z_-]{1,64}')
@@ -686,6 +848,8 @@ class MailCodeSession:
         remaining = self._remaining(local_deadline)
         if remaining <= 0:
             return None
+        if self._owns_session:
+            return self._wdmail_direct_json(url, local_deadline)
         response = None
         try:
             if self._owns_session and not _public_destination(url):
@@ -725,6 +889,62 @@ class MailCodeSession:
         finally:
             if response is not None:
                 response.close()
+
+    def _wdmail_direct_json(self, url, local_deadline):
+        """Fetch wdmail JSON directly on verified real IPs, retrying past proxy resets."""
+        parts = urlsplit(url)
+        if parts.scheme != 'https' or (parts.hostname or '').lower() != WD_HOST:
+            self.last_reason = 'invalid_url'
+            return None
+        path = (parts.path or '/m') + (('?' + parts.query) if parts.query else '')
+        ips = _wdmail_resolve_real_ips(local_deadline)
+        if not ips:
+            self.last_reason = 'provider_unavailable'
+            return None
+        iface_info = _physical_outbound_iface()
+        start_idx = getattr(self, '_wdmail_ip_idx', 0)
+        self._wdmail_ip_idx = start_idx + 1
+        ordered = ips[start_idx % len(ips):] + ips[:start_idx % len(ips)]
+        max_attempts = max(8, len(ordered) * 3)
+        for attempt in range(max_attempts):
+            remaining = self._remaining(local_deadline)
+            if remaining <= 0.4:
+                break
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                self.last_reason = 'cancelled'
+                return None
+            if attempt == 3:
+                # Network or NIC may have changed: refresh route and DNS once.
+                iface_info = _physical_outbound_iface(force=True)
+                refreshed = _wdmail_resolve_real_ips(local_deadline, force=True)
+                if refreshed:
+                    ordered = refreshed + [i for i in ordered if i not in refreshed]
+            ip = ordered[attempt % len(ordered)]
+            timeout = max(1.0, min(6.0, remaining / 2))
+            try:
+                status, headers, body = _fixed_ip_https_get(
+                    WD_HOST, path, ip, timeout=timeout,
+                    accept='application/json, */*;q=0.5', max_bytes=MAX_RESPONSE_BYTES, iface_info=iface_info)
+                if status == 200 and 'location' not in headers and 'json' in headers.get('content-type', '').lower():
+                    try:
+                        return json.loads(body.decode('utf-8-sig'))
+                    except Exception:
+                        self.last_reason = 'invalid_response'
+                        return None
+                self.last_reason = 'provider_unavailable'
+            except Exception:
+                self.last_reason = 'provider_unavailable'
+            delay = min(0.3, max(0.0, self._remaining(local_deadline) - 0.1))
+            if delay > 0:
+                if self.cancel_event is not None:
+                    if self.cancel_event.wait(delay):
+                        self.last_reason = 'cancelled'
+                        return None
+                else:
+                    time.sleep(delay)
+        if self.last_reason != 'cancelled':
+            self.last_reason = 'provider_unavailable'
+        return None
 
     @staticmethod
     def _wdmail_extract_code(subject, body):
