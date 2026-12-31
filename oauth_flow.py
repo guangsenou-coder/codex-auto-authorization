@@ -610,6 +610,112 @@ def _navigate_login(page, url, deadline, manual_wait=False, cancel_event=None):
         raise AuthorizationError(f'登录页导航失败（HTTP {int(response.status)}），尚未完成登录。', 'navigation_failed')
 
 
+def _is_create_password_page(page, text):
+    """Identify official signup / create-account password pages so we never POST registration."""
+    try:
+        path = (urlsplit(page.url).path or '').lower()
+    except Exception:
+        path = ''
+    compact = re.sub(r'\s+', '', text)
+    return (
+        '/create-account' in path
+        or any(x in compact for x in ('创建密码', '創建密碼', '你将使用此密码登录', '你將使用此密碼登入', '账户已存在', '帳戶已存在'))
+        or any(x in text for x in ('create a password', 'create your password', 'username_already_exists'))
+    )
+
+
+def _recover_create_password_page(page, attempts, cancel_event, on_status=None):
+    """Navigate away from signup/create-password back to official /log-in, bounded attempts."""
+    navs = [float(x.split(':', 1)[1]) for x in attempts if x.startswith('create_pw_recover_at:')]
+    now = time.monotonic()
+    if navs and now - max(navs) < 4:
+        return 'factor_pending'
+    if len(navs) >= 3:
+        raise AuthorizationError('官网将账号分流到注册创建密码页，自动切回登录页未完成，请单独手动验证。', 'page_unrecognized')
+    _raise_if_cancelled(cancel_event)
+    # Prefer an explicit official login link (已有账户？请登录 / Log in)
+    clicked = False
+    for link in page.locator('a, button').all():
+        try:
+            if not link.is_visible():
+                continue
+            label = _normalized_text(link.inner_text() or '')
+            href = link.get_attribute('href') or ''
+            if href and '/create-account' in href:
+                continue
+            if any(x in label for x in ('请登录', '请登入', '去登录', '去登入', '已有账户', '已有帳戶', 'log in', 'sign in')) and len(label) <= 30:
+                link.click(timeout=2500)
+                clicked = True
+                break
+        except Exception:
+            continue
+    if not clicked:
+        page.goto('https://auth.openai.com/log-in', wait_until='commit', timeout=20000)
+    attempts.add('create_pw_recover_at:' + str(now))
+    _progress(on_status, attempts, 'create_pw_recover', '官网进入注册页，已自动切回登录页处理。')
+    return 'factor_pending'
+
+
+def _password_submit_count(attempts):
+    for x in attempts:
+        if isinstance(x, str) and x.startswith('password_submit_count:'):
+            try:
+                return int(x.split(':', 1)[1])
+            except ValueError:
+                return 0
+    return 0
+
+
+def _last_password_submit_at(attempts):
+    stamps = []
+    for x in attempts:
+        if isinstance(x, str) and x.startswith('password_submit_at:'):
+            try:
+                stamps.append(float(x.split(':', 1)[1]))
+            except ValueError:
+                pass
+    return max(stamps) if stamps else None
+
+
+def _record_password_submit(attempts):
+    prev_count = _password_submit_count(attempts)
+    for x in list(attempts):
+        if isinstance(x, str) and (x.startswith('password_submit_at:') or x.startswith('password_submit_count:')):
+            attempts.discard(x)
+    attempts.add('password_submit_count:' + str(prev_count + 1))
+    attempts.add('password_submit_at:' + str(time.monotonic()))
+
+
+def _click_password_submit(page, password, cancel_event):
+    """Click the form's real submit button so React handlers run reliably; fallback to Enter."""
+    _raise_if_cancelled(cancel_event)
+    try:
+        for btn in page.locator('button[type="submit"]').all():
+            try:
+                if btn.is_visible() and btn.is_enabled():
+                    btn.click(timeout=2500)
+                    return
+            except Exception:
+                continue
+    except Exception:
+        pass
+    try:
+        buttons = page.locator('button:not([type])').all()
+    except Exception:
+        buttons = []
+    for b in buttons:
+        try:
+            if not b.is_visible() or not b.is_enabled():
+                continue
+            label = _normalized_text(b.inner_text() or '')
+            if label in ('继续', '继续登录', 'continue', 'log in', 'sign in', '登录', '登入', 'submit'):
+                b.click(timeout=2500)
+                return
+        except Exception:
+            continue
+    _submit(password, cancel_event)
+
+
 def _automate_step(page, account, attempts, on_status=None, cancel_event=None, deadline=None):
     """Return a fixed status, never DOM text or exception details."""
     _raise_if_cancelled(cancel_event)
@@ -621,15 +727,17 @@ def _automate_step(page, account, attempts, on_status=None, cancel_event=None, d
     _raise_if_cancelled(cancel_event)
     if any(x in text for x in ('account_deactivated', 'account has been deactivated', 'account has been deleted', '账号已停用', '账户已停用', '账号已删除', '账户已删除', '已删除或停用', 'deleted or deactivated')) or re.search(r'(?:账号|账户|帐户).{0,8}(?:删除|停用|禁用)', text):
         raise AuthorizationError('账号已删除或停用，已停止授权。', 'account_deactivated')
-    if any(x in text for x in ('incorrect password', 'invalid password', 'wrong password', '密码错误', '密码不正确', '邮箱或密码不正确', 'email or password is incorrect', 'invalid email or password')):
+    if any(x in text for x in ('incorrect password', 'invalid password', 'wrong password', '密码错误', '密码不正确', '邮箱或密码不正确', '电子邮箱地址或密码不正确', '邮箱地址或密码不正确', 'email or password is incorrect', 'incorrect email or password', 'invalid email or password')):
         raise AuthorizationError('页面明确提示账号或密码错误，已停止；不会猜测或重试密码。', 'invalid_password')
     if any(x in text for x in ('captcha', 'verify you are human', 'checking your browser', '验证您是人类', '验证你是真人')):
         return 'captcha_required'
+    if _is_create_password_page(page, text):
+        return _recover_create_password_page(page, attempts, cancel_event, on_status)
     password = _visible(page, 'input[type="password"]')
     if password is not None:
         if 'password' not in attempts:
             # Some hosted login versions display both fields together. Fill the
-            # current imported identity before the ONE password submission.
+            # current imported identity before password submission.
             email = _visible(page, 'input[type="email"], input[name="username"], input[autocomplete="username"]')
             if email is not None and 'email' not in attempts:
                 email.fill(account['email'], timeout=2500)
@@ -638,8 +746,22 @@ def _automate_step(page, account, attempts, on_status=None, cancel_event=None, d
             attempts.add('password')
             _raise_if_cancelled(cancel_event)
             password.fill(account['password'], timeout=2500)
-            _submit(password, cancel_event)
+            _click_password_submit(page, password, cancel_event)
+            _record_password_submit(attempts)
             _progress(on_status, attempts, 'password', '已提交密码，等待官方验证结果。')
+            return 'waiting'
+        # Bounded recovery for swallowed client-side submits (e.g. Enter pressed before
+        # Cloudflare Turnstile / React submit handler is ready): only if the password form
+        # is still sitting unchanged without any error banner for >= 8 seconds, click the
+        # submit button one more time (at most 2 submissions per browser run, never guesses).
+        last_ts = _last_password_submit_at(attempts)
+        cnt = _password_submit_count(attempts)
+        if cnt < 2 and (last_ts is None or time.monotonic() - last_ts >= 8):
+            _raise_if_cancelled(cancel_event)
+            password.fill(account['password'], timeout=2500)
+            _click_password_submit(page, password, cancel_event)
+            _record_password_submit(attempts)
+            _progress(on_status, attempts, 'password_resubmit', '密码表单仍未推进，已补点一次提交按钮（上限两次）。')
         return 'waiting'
     if _choose_password_option(page, attempts, cancel_event):
         _progress(on_status, attempts, 'password_choice', '已选择官网提供的密码登录方式。')
@@ -816,6 +938,10 @@ def _email_code_action(page, account, attempts, mail_source, cancel_event, deadl
     return 'submitted'
 
 
+EMAIL_POLL_MAX_ROUNDS = 4
+EMAIL_POLL_COOLDOWN_SECONDS = 8
+
+
 def _wait_for_callback(page, browser, callback, account, on_status, cancel_event,
                        deadline, manual_wait=False, idle_seconds=20, window_guard=None,
                        factor_grace_seconds=10, password_transition_seconds=35,
@@ -823,6 +949,7 @@ def _wait_for_callback(page, browser, callback, account, on_status, cancel_event
     attempts, fingerprint, idle_since = set(), None, time.monotonic()
     last_manual = None
     factor_since = None
+    email_poll_rounds, email_next_poll_at = 0, 0.0
 
     def ended(message, code, diagnostic=None):
         # Ending an operation does not erase a factor actually observed in this
@@ -850,15 +977,51 @@ def _wait_for_callback(page, browser, callback, account, on_status, cancel_event
             before = len(attempts)
             action = _automate_step(page, account, attempts, on_status, cancel_event, deadline)
             if action == 'email_otp_required' and mail_code_session is not None:
+                now_poll = time.monotonic()
+
                 def report_mail_stage(stage):
                     message = {'email_code_fetch': '正在读取本账号的新邮箱验证码。',
                                'email_code_submitted': '已提交邮箱验证码，等待官方授权结果。'}[stage]
                     on_status('running', message)
-                mail_action = _email_code_action(page, account, attempts, mail_code_session,
-                                                cancel_event, deadline, report_mail_stage)
-                if mail_action in ('submitted', 'waiting'):
-                    action = 'waiting'
-                    idle_since = time.monotonic()
+
+                if 'email_code_submitted' in attempts:
+                    mail_action = _email_code_action(page, account, attempts, mail_code_session,
+                                                    cancel_event, deadline, report_mail_stage)
+                    if mail_action in ('submitted', 'waiting'):
+                        action = 'waiting'
+                        idle_since = time.monotonic()
+                elif email_poll_rounds == 0:
+                    # Round 1 always runs immediately, preserving original behavior.
+                    mail_action = _email_code_action(page, account, attempts, mail_code_session,
+                                                    cancel_event, deadline, report_mail_stage)
+                    if mail_action in ('submitted', 'waiting'):
+                        action = 'waiting'
+                        idle_since = time.monotonic()
+                    else:
+                        email_poll_rounds = 1
+                        if time.monotonic() < deadline - 50:
+                            email_next_poll_at = time.monotonic() + EMAIL_POLL_COOLDOWN_SECONDS
+                            action = 'waiting'
+                            idle_since = time.monotonic()
+                elif email_poll_rounds < EMAIL_POLL_MAX_ROUNDS and now_poll < deadline - 50:
+                    if email_next_poll_at > now_poll:
+                        # Cooldown between bounded poll rounds: keep the official
+                        # window/session alive so late emails can still be read.
+                        action = 'waiting'
+                        idle_since = now_poll
+                    else:
+                        attempts.discard('email_code_attempted')
+                        mail_action = _email_code_action(page, account, attempts, mail_code_session,
+                                                        cancel_event, deadline, report_mail_stage)
+                        if mail_action in ('submitted', 'waiting'):
+                            action = 'waiting'
+                            idle_since = time.monotonic()
+                        else:
+                            email_poll_rounds += 1
+                            if email_poll_rounds < EMAIL_POLL_MAX_ROUNDS and time.monotonic() < deadline - 50:
+                                email_next_poll_at = time.monotonic() + EMAIL_POLL_COOLDOWN_SECONDS
+                                action = 'waiting'
+                                idle_since = time.monotonic()
             if len(attempts) != before:
                 idle_since = time.monotonic()
         except AuthorizationError as error:
@@ -936,9 +1099,44 @@ def _authorization_timeout(timeout_seconds, manual_wait, manual_timeout_seconds)
     return duration
 
 
+_BROWSER_SPAWN_LOCK = threading.Lock()
+_LAST_SPAWN_AT = [0.0]
+
+
+@__import__('contextlib').contextmanager
+def browser_spawn_guard(min_gap=1.2):
+    """Serialize subprocess creation (Playwright driver / Chrome) so concurrent
+    threads never inherit each other's pipe handles on Windows."""
+    with _BROWSER_SPAWN_LOCK:
+        gap = min_gap - (time.monotonic() - _LAST_SPAWN_AT[0])
+        if gap > 0:
+            time.sleep(gap)
+        try:
+            yield
+        finally:
+            _LAST_SPAWN_AT[0] = time.monotonic()
+
+
+@__import__('contextlib').contextmanager
+def _serialized_pw():
+    from playwright.sync_api import sync_playwright
+    cm = sync_playwright()
+    with browser_spawn_guard(min_gap=1.2):
+        pw = cm.__enter__()
+    try:
+        yield pw
+    finally:
+        try:
+            cm.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+
 def authorize_account(account, on_status, cancel_event, *, timeout_seconds=180,
                       browser_channel='chrome', headless=True, proxy_url=None,
-                      manual_wait=False, background_window=False, manual_timeout_seconds=600):
+                      manual_wait=False, background_window=False, manual_timeout_seconds=600,
+                      browser_pid_out=None):
     if background_window and (headless or manual_wait):
         raise AuthorizationError('后台隐藏窗口模式不能与 headless 或人工可见等待同时启用。', 'invalid_browser')
     if browser_channel not in ('chrome', 'msedge', 'edge'):
@@ -958,7 +1156,7 @@ def authorize_account(account, on_status, cancel_event, *, timeout_seconds=180,
         mail_source = _prepare_mail_code_session(account, cancel_event, deadline)
         from playwright.sync_api import sync_playwright
         on_status('running', '正在打开独立浏览器，使用官方 Codex OAuth 登录。')
-        with sync_playwright() as pw:
+        with _serialized_pw() as pw:
             # Playwright's fresh BrowserContext is already isolated; these flags
             # make the intended clean/incognito behavior explicit and prevent
             # extensions or prior browser UI state from entering the flow.
@@ -970,7 +1168,14 @@ def authorize_account(account, on_status, cancel_event, *, timeout_seconds=180,
                 options['args'].append('--window-position=-32000,-32000')
             if proxy:
                 options['proxy'] = proxy
-            browser = pw.chromium.launch(**options)
+            with browser_spawn_guard(min_gap=1.2):
+                browser = pw.chromium.launch(**options)
+            if isinstance(browser_pid_out, list):
+                try:
+                    from background_window import browser_pid
+                    browser_pid_out.append(browser_pid(browser))
+                except Exception:
+                    pass
             window_guard = None
             try:
                 if background_window:
@@ -1006,8 +1211,12 @@ def authorize_account(account, on_status, cancel_event, *, timeout_seconds=180,
                         pass
     except AuthorizationError:
         raise
-    except Exception:
-        raise AuthorizationError('浏览器启动或授权失败；请确认已安装所选 Chrome/Edge 和 Playwright。', 'browser_failed') from None
+    except Exception as exc:
+        etype = type(exc).__name__
+        ecode = 'navigation_failed' if 'Timeout' in etype else 'browser_failed'
+        emsg = ('登录页加载失败（网络或浏览器超时），可重试。' if ecode == 'navigation_failed'
+                else '浏览器启动或授权失败；请确认已安装所选 Chrome/Edge 和 Playwright。')
+        raise AuthorizationError(emsg, ecode, {'exception_type': etype}) from None
     finally:
         if mail_source is not None:
             try:

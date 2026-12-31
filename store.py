@@ -137,7 +137,7 @@ def _wrapped_rows(lines):
     return result
 
 
-def parse_accounts(text: str):
+def _parse_accounts_legacy(text: str):
     """Parse legacy 2/3 fields or optional fourth private mailbox-code URL.
 
     Validation errors contain only a line number and finite explanation. The
@@ -255,6 +255,230 @@ def parse_accounts(text: str):
     return accounts, errors
 
 
+_SMART_EMAIL_RE = re.compile(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}')
+_SMART_B32_RE = re.compile(r'^[A-Za-z2-7]{16,64}$')
+_SMART_LABEL_RE = re.compile(
+    r'(?:^|\s|[|｜,，;；]|-{2,})(账号|帐号|邮箱|email|account|密码|password|pwd|pass|'
+    r'2fa|totp(?:_secret)?|验证器(?:密钥)?|身份验证器|两步验证|二步验证|密钥|'
+    r'接码(?:地址|链接)?|收码(?:地址|链接)?|邮箱链接|取件(?:链接|地址)?)\s*[:：]\s*', re.I)
+_SMART_PREFIX_STRIP = re.compile(
+    r'^\s*(?:账号|帐号|邮箱|email|account|密码|password|pwd|pass|2fa|totp(?:_secret)?|'
+    r'验证器(?:密钥)?|身份验证器|两步验证|二步验证|密钥|接码(?:地址|链接)?|收码(?:地址|链接)?|'
+    r'邮箱链接|取件(?:链接|地址)?)\s*[:：=]\s*', re.I)
+
+_SMART_EMAIL_TAGS = {'账号', '帐号', '邮箱', 'email', 'account'}
+_SMART_PASS_TAGS = {'密码', 'password', 'pwd', 'pass'}
+_SMART_TOTP_TAGS = {'2fa', 'totp', 'totp_secret', '验证器', '验证器密钥', '身份验证器', '两步验证', '二步验证', '密钥'}
+_SMART_MAIL_TAGS = {'接码', '接码地址', '接码链接', '收码', '收码地址', '收码链接', '邮箱链接', '取件', '取件链接', '取件地址'}
+
+
+def _smart_split_row(raw):
+    s = str(raw or '').strip().strip('`').strip()
+    if not s:
+        return []
+    matches = list(_SMART_LABEL_RE.finditer(s))
+    if len(matches) >= 2:
+        out = []
+        for idx, m in enumerate(matches):
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(s)
+            val = s[m.end():end].strip().strip('，,;；|｜').strip()
+            if val:
+                out.append((m.group(1).lower(), val))
+        return out
+    parts = re.split(r'\s*(?:-{2,}|—{1,2}|－{2,}|\t|\||｜)\s*', s)
+    if len(parts) == 1 and ' ' in s and '\n' not in s:
+        chunks = s.split()
+        fieldish = sum(1 for c in chunks if ('@' in c or c.lower().startswith('http') or _SMART_B32_RE.fullmatch(c)))
+        if fieldish >= 2 and len(chunks) <= 8:
+            parts = chunks
+    out = []
+    for p in parts:
+        p = _SMART_PREFIX_STRIP.sub('', p.strip().strip('`').strip()).strip()
+        if p:
+            out.append(('', p))
+    return out
+
+
+def _smart_classify(tag, val):
+    v = str(val or '').strip().strip('"').strip("'").strip('`').strip()
+    if not v:
+        return None, ''
+    tl = tag.lower()
+    if tl in _SMART_EMAIL_TAGS:
+        m = _SMART_EMAIL_RE.search(v)
+        return ('email', m.group(0)) if m else (None, '')
+    if tl in _SMART_PASS_TAGS:
+        return 'password', v
+    if tl in _SMART_TOTP_TAGS:
+        if v.lower().startswith('otpauth://'):
+            return 'totp', v
+        return 'totp', re.sub(r'\s+', '', v)
+    if tl in _SMART_MAIL_TAGS:
+        v_fix = re.sub(r'^(https?)\\://', lambda m: m.group(1) + '://', v, flags=re.I).strip()
+        if v_fix.lower().startswith('http://'):
+            v_fix = 'https://' + v_fix[7:]
+        elif not v_fix.lower().startswith('https://') and '/' in v_fix:
+            v_fix = 'https://' + v_fix
+        return 'mail', v_fix
+
+    # Untagged: classify by content shape
+    v_fix = re.sub(r'^(https?)\://', lambda m: m.group(1) + '://', v, flags=re.I)
+    low = v_fix.lower()
+    if low.startswith('otpauth://'):
+        return 'totp', v_fix
+    if re.match(r'^https?://', v_fix, re.I):
+        # Upgrade plain http:// bearer mail links to https:// for compatibility
+        if low.startswith('http://'):
+            v_fix = 'https://' + v_fix[7:]
+        return 'mail', v_fix
+    # Bare domain/path link without scheme (e.g. hub.xxx.com/mailcode/c/...)
+    if ('/' in v_fix and ' ' not in v_fix and '@' not in v_fix
+            and re.match(r'^[A-Za-z0-9.-]+\.[A-Za-z]{2,}/\S+$', v_fix)):
+        return 'mail', 'https://' + v_fix
+
+    em = _SMART_EMAIL_RE.search(v_fix)
+    if em and em.group(0) == v_fix.strip('.,;，；'):
+        return 'email', em.group(0)
+
+    compact = re.sub(r'\s+', '', v_fix)
+    # TOTP base32: uppercase preferred; 16-64 chars of A-Z2-7
+    if _SMART_B32_RE.fullmatch(compact):
+        upp = compact.upper()
+        # Strings with special symbols were excluded by regex; lowercase base32 is still TOTP-ish
+        return 'totp', upp
+    return 'password', v_fix
+
+
+def _smart_rescue_line(raw_line):
+    from mail_codes import normalize_mail_code_url
+    toks = _smart_split_row(raw_line)
+    if not toks:
+        return None
+    emails, passes, totps, mails = [], [], [], []
+    for tag, val in toks:
+        kind, cleaned = _smart_classify(tag, val)
+        if kind == 'email':
+            emails.append(cleaned)
+        elif kind == 'password':
+            passes.append(cleaned)
+        elif kind == 'totp':
+            totps.append((tag != '', cleaned))
+        elif kind == 'mail':
+            mails.append(cleaned)
+
+    if not emails:
+        return None
+
+    # Disambiguate when multiple base32-looking strings exist:
+    # Score TOTP likelihood (32 chars exact, pure uppercase, tagged as 2FA).
+    def totp_score(item):
+        tagged, c = item
+        sc = 10 if tagged else 0
+        if len(c) == 32:
+            sc += 8
+        elif len(c) in (16, 20, 24):
+            sc += 3
+        if c.isupper() and re.fullmatch(r'[A-Z2-7]+', c):
+            sc += 4
+        return sc
+
+    totps_sorted = sorted(totps, key=totp_score, reverse=True)
+    chosen_totp = ''
+    if totps_sorted:
+        best_tagged, best_str = totps_sorted[0]
+        # Only treat as TOTP if tagged, valid base32, or a strong 32-char uppercase candidate
+        if best_tagged or normalize_totp_safe(best_str):
+            chosen_totp = best_str
+            # Any other unclaimed totp-like strings become password candidates if not duplicates
+            for tagged, c in totps_sorted[1:]:
+                if c != chosen_totp and c not in passes:
+                    passes.append(c)
+
+    # Pick password: prefer explicit strings containing symbols or lowercase letters
+    pw_pool = [p for p in passes if p and not _SMART_EMAIL_RE.fullmatch(p.strip()) and not p.lower().startswith('http')]
+    if not pw_pool:
+        return None
+
+    def pw_score(p):
+        sc = 0
+        if re.search(r'[^A-Za-z0-9]', p):
+            sc += 6
+        if re.search(r'[a-z]', p) and re.search(r'[A-Z0-9]', p):
+            sc += 3
+        if 8 <= len(p) <= 40:
+            sc += 2
+        if re.fullmatch(r'[A-Z2-7]{32}', p):
+            sc -= 5
+        if re.search(r'会员|到期|有效期|备注|订阅|Plus|plus', p):
+            sc -= 12
+        return sc
+
+    password = sorted(pw_pool, key=pw_score, reverse=True)[0]
+    # Avoid picking the exact same string as TOTP unless truly duplicated by user
+    if chosen_totp and password == chosen_totp and len(pw_pool) > 1:
+        alts = [p for p in pw_pool if p != chosen_totp]
+        if alts:
+            password = sorted(alts, key=pw_score, reverse=True)[0]
+
+    email = emails[0].strip()
+    if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email) or not password:
+        return None
+    try:
+        totp = normalize_totp(chosen_totp) if chosen_totp else ''
+        rec = {'email': email, 'password': password, 'totp_secret': totp}
+        if mails:
+            # Never silently drop a user-supplied link: surface a link error instead.
+            rec['mail_code_url'] = normalize_mail_code_url(mails[0])
+        return rec
+    except Exception:
+        return None
+
+
+def normalize_totp_safe(value):
+    try:
+        return bool(normalize_totp(value))
+    except Exception:
+        return False
+
+
+def parse_accounts(text: str):
+    """Smart wrapper: legacy order first; auto-rescue scrambled/misordered rows."""
+    accounts, errors = _parse_accounts_legacy(text)
+    if not errors:
+        return accounts, errors
+    if isinstance(text, str) and text.lstrip().startswith('['):
+        # JSON input: rescue dict items by keys even if password/totp missing keys
+        return accounts, errors
+
+    lines = str(text or '').splitlines()
+    rescued = []
+    rescued_line_nums = set()
+    for err in errors:
+        ln = err.get('line')
+        if not isinstance(ln, int) or ln < 1 or ln > len(lines):
+            continue
+        raw_line = lines[ln - 1]
+        if len(raw_line) > 5000 or raw_line.lstrip().startswith('#'):
+            continue
+        rec = _smart_rescue_line(raw_line)
+        if rec is not None:
+            rescued.append((ln, rec))
+            rescued_line_nums.add(ln)
+
+    if not rescued:
+        return accounts, errors
+
+    final_errors = [e for e in errors if e.get('line') not in rescued_line_nums]
+    merged = list(accounts) + [r for _, r in rescued]
+    # Preserve original line order by locating email position in input text
+    order_map = {}
+    for idx, l in enumerate(lines):
+        for m in _SMART_EMAIL_RE.finditer(l):
+            order_map.setdefault(m.group(0).lower(), idx)
+    merged.sort(key=lambda r: order_map.get(r['email'].lower(), 10**6))
+    return merged, final_errors
+
+
 class AccountStore:
     def __init__(self, path: Path, cipher):
         self.path, self.cipher = Path(path), cipher
@@ -316,7 +540,58 @@ class AccountStore:
     def list_accounts(self):
         with self.connect() as db:
             rows = db.execute('SELECT id,email,has_totp,has_mail_code,status,stage,error,error_code,created_at,updated_at FROM accounts ORDER BY created_at,id').fetchall()
-        return [dict(row) for row in rows]
+        return [{**dict(row), 'has_totp': bool(row['has_totp']), 'has_mail_code': bool(row['has_mail_code'])} for row in rows]
+
+    def reimport_accounts(self, values, clear_unlisted=False):
+        """Fresh re-import: every supplied email is updated, reset to pending and
+        returned in target_ids for full re-authorization. Old tokens are kept only
+        as fallback archive (never read by OAuth login; overwritten on success)."""
+        dedup = {}
+        for value in values:
+            dedup[str(value['email']).strip().casefold()] = value
+        from mail_codes import normalize_mail_code_url
+        target_ids = []
+        updated = 0
+        created = 0
+        with self.connect() as db:
+            existing = {row['email'].casefold(): row for row in db.execute('SELECT id, email, private FROM accounts').fetchall()}
+            if clear_unlisted:
+                for em_l, row in existing.items():
+                    if em_l not in dedup:
+                        db.execute('DELETE FROM accounts WHERE id=?', (row['id'],))
+            for em_l, value in dedup.items():
+                mail_code_url = value.get('mail_code_url', '')
+                if mail_code_url:
+                    mail_code_url = normalize_mail_code_url(mail_code_url)
+                stamp = now_iso()
+                row = existing.get(em_l)
+                if row is not None:
+                    old_private = self.private_account(row['id'])
+                    private = {
+                        'password': value['password'],
+                        'totp_secret': value['totp_secret'],
+                        'mail_code_url': mail_code_url,
+                        'tokens': old_private.get('tokens'),
+                    }
+                    aid = row['id']
+                    db.execute(
+                        "UPDATE accounts SET private=?, has_totp=?, has_mail_code=?, status='pending', stage='已重新导入，待全新授权', error='', error_code='', updated_at=? WHERE id=?",
+                        (self.cipher.encrypt(private), bool(value['totp_secret']), bool(mail_code_url), stamp, aid))
+                    updated += 1
+                else:
+                    aid = uuid.uuid4().hex
+                    private = {
+                        'password': value['password'],
+                        'totp_secret': value['totp_secret'],
+                        'mail_code_url': mail_code_url,
+                        'tokens': None,
+                    }
+                    db.execute(
+                        "INSERT INTO accounts (id,email,private,has_totp,has_mail_code,status,stage,error,error_code,created_at,updated_at) VALUES (?,?,?,?,?,'pending','等待授权','','',?,?)",
+                        (aid, value['email'], self.cipher.encrypt(private), bool(value['totp_secret']), bool(mail_code_url), stamp, stamp))
+                    created += 1
+                target_ids.append(aid)
+        return len(target_ids), 0, target_ids, created, updated
 
     def private_account(self, account_id):
         with self.connect() as db:

@@ -1,5 +1,18 @@
 # Codex账号全自动授权
 
+<!-- workbench-full-source -->
+## 清晰玻璃版 · 完整源码
+
+最新完整程序、网页界面和本地资源已合并到默认分支。
+
+[下载完整源码 ZIP](https://github.com/guangsenou-coder/codex-auto-authorization/archive/refs/heads/main.zip) · [从源码运行](#从源码运行) · [文件校验清单](./docs/clear-glass/SHA256SUMS.txt)
+
+![清晰玻璃工作台的空列表、导入提示与侧栏](./docs/clear-glass/workbench.png)
+
+*预览使用虚构数据。下载后请按「从源码运行」准备环境。源码包不含 Windows 便携运行时、个人账号、登录状态、使用记录或本机备份。*
+
+本次更新已发布到主分支。下方 v3.6.3 的便携版链接仍指向历史版本。
+
 **Codex 批量授权 / OAuth 登录 / 2FA·TOTP / 邮箱验证码 / ChatGPT 网页版检查 / Windows 本地账号工作台。**
 
 把账号资料粘贴或导入文件，先预览格式，再一键执行正常的官方授权流程；按本批账号数自动安排并发，最多 20 路。分别记录 **Codex 授权结果** 与 **ChatGPT 网页登录结果**，把符合规则的成功授权导出为 **Cockpit JSON、CPA ZIP 或 sub2api JSON**。
@@ -12,7 +25,7 @@
 
 [下载 Windows 便携版](https://github.com/guangsenou-coder/codex-auto-authorization/releases) · [完整功能清单](docs/功能清单.md) · [使用与常见问题](docs/使用与常见问题.md) · [安全与隐私](SECURITY.md) · [更新记录](CHANGELOG.md)
 
-## 最新版本：v3.6.3
+## 历史版本 · v3.6.3
 
 彩色玻璃工作台、分层字体排版、列表旁一键处理及进度/停止入口；修复邮箱验证被停止或超时覆盖，以及无收码链接账号反复后台处理的问题。**全部原有导入、网页检查和三种导出功能保留。**
 

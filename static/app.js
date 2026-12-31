@@ -34,7 +34,7 @@
   const processingScope = () => selected.size ? (state?.accounts || []).filter((a) => selected.has(a.id)) : state?.accounts || [];
   const processingRows = () => processingScope().filter(unresolved);
   const websiteResult = (id) => state?.web_checks?.[id];
-  const websiteBlocked = (a) => a.has_mail_code !== true && websiteResult(a.id)?.status === "email_otp_required";
+  const websiteBlocked = (a) => !(a.has_mail_code === true || a.has_mail_code === 1) && websiteResult(a.id)?.status === "email_otp_required";
   const websiteScope = () => selected.size ? processingScope().filter((a) => a.status !== "running") : processingScope().filter((a) => a.status !== "success" && a.status !== "running" && a.error_code !== "account_deactivated");
   const websiteRows = () => websiteScope().filter((a) => !websiteBlocked(a));
   const canOpenWebsite = (id) => ready() && (!anyRunning() || (websiteResult(id)?.window_open === true && !state?.running));
@@ -80,7 +80,8 @@
   function filtered() {
     if (!state) return [];
     const query = $("search").value.trim().toLowerCase(), filter = $("filter").value;
-    const rows = state.accounts.filter((a) => M.matches(a, filter) && String(a.email).toLowerCase().includes(query));
+    const pred = tabFilters.includes(filter) ? (a) => M.tabMatch(a, filter) : (a) => M.matches(a, filter);
+    const rows = state.accounts.filter((a) => pred(a) && String(a.email).toLowerCase().includes(query));
     const sort = $("sort").value;
     if (sort === "email") rows.sort((a,b) => a.email.localeCompare(b.email));
     if (sort === "updated") rows.sort((a,b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
@@ -115,7 +116,7 @@
       planCell.title = rawPlan ? `授权返回标签：${rawPlan}` : M.plan(a);
       if (a.plan_group === "Business") planCell.append(make("div", "团队 / 组织套餐", "account-meta"));
       row.append(planCell);
-      const reason = M.remedy(a), cell = make("td"); cell.setAttribute("data-reason-title", reason.title); cell.append(make("div", a.status === "running" ? a.stage || reason.title : M.blockedEmail(a) || M.verificationHistory(a) ? reason.text : M.webContext(a, web) || reason.text, a.status === "running" ? "row-stage" : "row-reason")); row.append(cell);
+      const reason = M.remedy(a), cell = make("td"); cell.setAttribute("data-reason-title", reason.title); cell.title = reason.title + "\n" + reason.text; cell.append(make("div", a.status === "running" ? a.stage || reason.title : M.blockedEmail(a) || M.verificationHistory(a) ? reason.text : M.webContext(a, web) || reason.text, a.status === "running" ? "row-stage" : "row-reason")); row.append(cell);
       const actionCell = make("td"), actions = make("div", undefined, "row-actions");
       // A manual-verification row remains actionable while a background batch is
       // running. Clicking it opens the guide; the guide can stop the batch and
@@ -158,7 +159,7 @@
     for (const number of [1,3,5,8,20]) { const selectedPreset = !automatic && Number(manualWorkerValue) === number; $("workers-" + number).disabled = !ok || running; $("workers-" + number).classList.toggle("active", selectedPreset); $("workers-" + number).setAttribute("aria-pressed", String(selectedPreset)); }
     const counts = queueCounts();
     text("workers-configured", running ? queue().workers : nextWorkers); text("workers-active", running ? counts.active : 0); text("workers-waiting", running ? counts.waiting : 0);
-    text("workers-hint", isStopping ? "停止中，不会启动新的账号；等运行数归零后即可设置下一轮并发。" : running ? `本轮按 ${queue().workers} 路运行（${queue().worker_mode === "auto" ? "自动" : "手动"}），最多 20 路。运行结束后按所选模式计算下一轮，不沿用旧任务数量。` : automatic ? `自动按本次实际账号数分配，最多 20 路。账号处理：${runnable.length} 个 / ${nextWorkers} 路；网页检查：${webRows.length} 个 / ${M.effectiveWorkers(webRows.length)} 路。剩余账号自动排队，不需要手选。` : `手动填写 1–20；本次最多 ${manualWorkerValue || "—"} 路，不足时按实际账号数运行。切换“自动”可按每批数量分配。`);
+    text("workers-hint", isStopping ? "停止中，不会启动新的账号；等运行数归零后即可设置下一轮并发。" : running ? `本轮按 ${queue().workers} 路运行（${queue().worker_mode === "auto" ? "自动" : "手动"}），最多 20 路。运行结束后按所选模式计算下一轮，不沿用旧任务数量。` : automatic ? `自动按本次实际账号数分配，默认最多 5 路稳定并发（防多开挤兑）。账号处理：${runnable.length} 个 / ${nextWorkers} 路；网页检查：${webRows.length} 个 / ${M.effectiveWorkers(webRows.length)} 路。剩余账号自动排队，不需要手选。` : `手动填写 1–20；本次最多 ${manualWorkerValue || "—"} 路，不足时按实际账号数运行。切换“自动”可按每批数量分配。`);
     $("stopping-note").hidden = !isStopping;
     $("selection-bar").hidden = !selected.size; text("selection-count", `已选 ${selected.size} 个`);
     const shown = pageRows(), checked = shown.filter((a) => selected.has(a.id)).length, visibleIds = new Set(filtered().map((a) => a.id));
@@ -174,27 +175,28 @@
     text("copy-btn", format?.can_copy === false ? "此格式请下载 ZIP" : "复制 JSON");
     text("export-format-hint", format?.id === "cpa_zip" ? "下载后先解压，每个账号一份 JSON，再导入 CPA。" : format?.id === "sub2api" ? "使用 sub2api 的“数据导入”，不是单个 Token 输入框。" : "到 Cockpit 的账号 JSON 导入窗口，粘贴或选择下载文件。");
     text("plus-count", `本机可导出：${planBreakdown((state?.accounts || []).filter(M.exportable))}。Business ProLite 与明确 Free/试用账号不导出，记录仍保留。`); $("export-empty").hidden = !state || exports.length > 0;
-    const validPreview = previewData && previewRevision === inputRevision && previewData.new_count > 0;
+    const taskCount = previewData ? new Set((previewData.rows || []).map(r => String(r.email || "").toLowerCase())).size : 0;
+    const validPreview = previewData && previewRevision === inputRevision && taskCount > 0;
     $("preview-btn").disabled = !ok || running || !(importMode === "paste" ? $("import-text").value.trim() : $("import-file").files?.length);
     $("import-only-btn").disabled = !ok || running || !validPreview; $("import-start-btn").disabled = !ok || running || !validPreview;
-    text("import-start-btn", validPreview ? `导入并开始（新增 ${previewData.new_count} 个 · ${concurrencyLabel(previewData.new_count)}）` : "导入并开始");
-    text("import-workers-hint", validPreview ? `仅处理本次新增 ${previewData.new_count} 个，${concurrencyLabel(previewData.new_count)}，最多 20 路；已有账号不会混进本轮。` : "预览后按本次新增账号数自动分配，最多 20 路；已有账号不会混进本轮。");
+    text("import-start-btn", validPreview ? `全部重新导入并开始（共 ${taskCount} 个 · ${concurrencyLabel(taskCount)}）` : "导入并开始");
+    text("import-workers-hint", validPreview ? `本次 ${taskCount} 个账号全部重新授权（含列表中已有同邮箱），${concurrencyLabel(taskCount)}。` : "本次识别出的全部账号都会重新授权，默认自动 5 路。");
     for (const id of ["import-text","import-file","clear-input","import-tab-paste","import-tab-file"]) $(id).disabled = busy;
     $("save-edit").disabled = !ok || running || (!$("edit-password").value && !$("edit-totp").value.trim());
     $("hero-action").disabled = !ok || (running && heroKind !== "verify-live");
     updateVerify(); updateDetail();
   }
   function renderOverview() {
-    const rows = state.accounts, paid = rows.filter(M.exportable), manual = rows.filter(M.needsVerification), todo = rows.filter(M.recoverable), issues = rows.filter((a) => a.status === "failed");
+    const rows = state.accounts, paid = rows.filter(M.exportable), manual = rows.filter((a) => M.tabMatch(a, "verify")), todo = rows.filter((a) => M.tabMatch(a, "recoverable")), issues = rows.filter((a) => M.tabMatch(a, "issues"));
     // Keep the two processing controls in a stable place. Moving Export above
     // them after one successful account hid website continuation below the fold.
     document.querySelector('.side-panel').classList.toggle('export-first', false);
     document.querySelector('.overview').classList.toggle('has-accounts', rows.length > 0);
-    for (const f of tabFilters) $("tab-"+f).setAttribute("data-count", rows.filter(a=>M.matches(a,f)).length);
+    for (const f of tabFilters) $("tab-"+f).setAttribute("data-count", rows.filter(a=>M.tabMatch(a,f)).length);
     text("count-total", rows.length); text("count-ready", paid.length); text("count-verify", manual.length); text("count-issues", issues.length);
     text("all-note", `Codex 授权成功 ${rows.filter((a) => a.status === "success").length} 个 · 结果保留`);
     text("ready-note", planBreakdown(paid));
-    text("issues-note", `${issues.filter((a)=>a.error_code==="account_deactivated").length} 个 Codex 提示停用，网页版可另行复核`);
+    const issDeact = issues.filter((a)=>a.error_code==="account_deactivated").length, issSucc = issues.filter((a)=>a.status==="success").length; text("issues-note", `${issDeact} 个停用 · ${issSucc} 个已登录非Plus · ${issues.length-issDeact-issSucc} 个其他`);
     if (stopping()) {
       heroKind = "stopping";
       const counts = queueCounts();
@@ -225,8 +227,10 @@
     const taskIds = new Set(queue().task_ids || []), batch = rows.filter((a) => taskIds.has(a.id)), total = queue().task_total || 0, finished = queue().task_finished || 0;
     $("task-progress").hidden = !total; const percent = total ? Math.round(finished/total*100) : 0;
     const isStopping = stopping(), counts = queueCounts();
-    text("progress-label", isStopping ? `停止收尾 · ${counts.active} 个运行中 / ${counts.waiting} 个排队中` : `本轮已处理 ${finished} / ${total}`); text("progress-percent", isStopping ? "等待退出" : `${percent}%`); $("progress").value = percent; $("progress").hidden = isStopping;
-    text("batch-result", isWebQueue() ? `网页已检查 ${queue().task_finished || 0} / ${queue().task_total || 0}。结果单独记录；验证码、超时不算停用。` : `成功 ${batch.filter((a)=>a.status==="success").length} · 等验证 ${batch.filter(M.needsVerification).length} · 需检查 ${batch.filter((a)=>a.status==="failed").length} · 待继续 ${batch.filter((a)=>a.status==="cancelled").length}。已处理不等于全部成功。`);
+    text("progress-label", isStopping ? `停止收尾 · ${counts.active} 个运行中 / ${counts.waiting} 个排队中` : anyRunning() ? `本轮已处理 ${finished} / ${total}` : `上轮任务已处理 ${finished} / ${total}（上轮批次）`); text("progress-percent", isStopping ? "等待退出" : `${percent}%`); $("progress").value = percent; $("progress").hidden = isStopping;
+    const cExp = rows.filter((a)=>M.tabMatch(a,"exportable")).length, cVer = rows.filter((a)=>M.tabMatch(a,"verify")).length, cRec = rows.filter((a)=>M.tabMatch(a,"recoverable")).length, cIss = rows.filter((a)=>M.tabMatch(a,"issues")).length;
+    const cDeact = rows.filter((a)=>a.error_code==="account_deactivated" && M.tabMatch(a,"issues")).length, cSucc = rows.filter((a)=>a.status==="success" && M.tabMatch(a,"issues")).length, cOther = Math.max(0, cIss - cDeact - cSucc);
+    text("batch-result", isWebQueue() ? `网页已检查 ${queue().task_finished || 0} / ${queue().task_total || 0}。结果单独记录；验证码、超时不算停用。` : `全池实时：可导出 ${cExp} · 等验证 ${cVer} · 待处理 ${cRec} · 需检查 ${cIss}（停用 ${cDeact} / 非导出成功 ${cSucc} / 其他 ${cOther}），四标签合计 ${cExp+cVer+cRec+cIss} = 全部 ${rows.length}。`);
   }
   function render() {
     const known = new Set(state.accounts.map((a) => a.id)); for (const id of selected) if (!known.has(id)) selected.delete(id);
@@ -278,31 +282,33 @@
   function invalidatePreview() { inputRevision++;previewData=null;$("import-preview").hidden=true;text("import-result","");renderControls(); }
   function clearImport() { $("import-text").value="";$("import-file").value="";text("file-name","");invalidatePreview(); }
   function importBody() {
-    if(importMode==="paste")return {text:$("import-text").value};
+    const clearUnlisted=Boolean($("import-clear-unlisted")?.checked);
+    if(importMode==="paste")return {text:$("import-text").value,reauth_all:true,clear_unlisted:clearUnlisted};
     const file=$("import-file").files?.[0];if(!file)throw new Error("请先选择账号文件。");
     if(file.size>2_000_000)throw new Error("文件超过 2 MB，请拆分后导入。");
     if(!/\.(docx|txt|csv|json)$/i.test(file.name))throw new Error("请选择 DOCX、TXT、CSV 或 JSON 文件。");
-    const body=new FormData();body.append("file",file);return body;
+    const body=new FormData();body.append("file",file);body.append("reauth_all","1");body.append("clear_unlisted",clearUnlisted?"1":"0");return body;
   }
   async function previewImport() {
     const revision=inputRevision;
     await act(async()=>{const data=await request("/api/import-preview",importBody());if(inputRevision!==revision)return;previewData=data;previewRevision=revision;
       text("preview-new",data.new_count||0);text("preview-duplicates",data.duplicates||0);text("preview-errors",data.errors?.length||0);
-      $("preview-rows").replaceChildren(...(data.rows||[]).slice(0,50).map((a)=>{const row=make("div",undefined,"preview-row");const meta=(a.duplicate?"重复 · 跳过":a.has_totp?"新增 · 含验证器密钥":"新增 · 无验证器密钥")+(a.has_mail_code?" · 自动邮箱收码":"");row.append(make("span",a.email),make("span",meta));return row;}));
+      $("preview-rows").replaceChildren(...(data.rows||[]).slice(0,50).map((a)=>{const row=make("div",undefined,"preview-row");const meta=(a.duplicate?"已有同邮箱 · 覆盖重新授权":a.has_totp?"新增 · 含验证器密钥":"新增 · 无验证器密钥")+(a.has_mail_code?" · 自动邮箱收码":"");row.append(make("span",a.email),make("span",meta));return row;}));
       const errors=(data.errors||[]).map((e)=>`第 ${e.line} 行：${e.error}`).join("\n");text("preview-error-list",errors);$("preview-error-list").hidden=!errors;$("import-preview").hidden=false;
-      text("import-result",data.new_count?"":data.detected?"这些账号已经在列表中，不会重复导入或覆盖旧资料。":"没有识别到可导入账号，请按示例检查格式。");
+      $("import-result")?.classList.add("is-info");text("import-result",data.detected?"本次识别到的账号（含列表中已有的同邮箱）将全部重新授权，不会跳过。":"没有识别到可导入账号，请按示例检查格式。");
     },"import-result");
   }
   async function importAccounts(andStart) {
-    if(!previewData||previewRevision!==inputRevision||!previewData.new_count)throw new Error("请先检查并预览，确认新增账号数量。");
+    const taskCount=previewData?new Set((previewData.rows||[]).map(r=>String(r.email||"").toLowerCase())).size:0;
+    if(!previewData||previewRevision!==inputRevision||taskCount<=0)throw new Error("请先检查并预览，确认有可导入的账号。");
     const workers=andStart?requestedWorkers():"auto";
-    if(andStart&&workers!=="auto"&&workers>8&&!await confirmAction("导入并按当前并发开始",`将导入并处理本次 ${previewData.new_count} 个新增账号，使用 ${M.effectiveWorkers(previewData.new_count, workers)} 路并发。有收码链接的账号会自动尝试读取本次邮箱验证码。`,"导入并开始"))return;
-    await act(async()=>{const data=await request(importMode==="file"?"/api/import-file":"/api/import",importBody());
+    if(andStart&&workers!=="auto"&&workers>8&&!await confirmAction("全部重新导入并开始",`将对本次 ${taskCount} 个账号全部重新走官方登录（不跳过任何旧记录），使用 ${M.effectiveWorkers(taskCount, workers)} 路并发。`,"导入并开始"))return;
+    await act(async()=>{const body=importBody();const data=await request(importMode==="file"?"/api/import-file":"/api/import",body);
       clearImport();await refresh();
-      let started=false;const ids=(data.imported_ids||[]).filter((id)=>account(id)?.status==="pending");
-      if(andStart&&ids.length){await request("/api/run",{ids,workers,mode:"background"});armRoundExport(ids);started=true;}
-      const message=`已导入 ${data.imported||0} 个，跳过重复 ${data.skipped||0} 个`+(data.errors?.length?`，${data.errors.length} 行格式有误未导入。`:"。")+(started?"只对本次新增账号开始处理。":"未启动登录，随时可以开始。");
-      text("import-result",message);$("import-dialog").close();notice(message);page=1;
+      let started=false;const ids=Array.from(new Set(data.imported_ids||[]));
+      if(andStart&&ids.length){await request("/api/run",{ids,workers,mode:"background",force:true});armRoundExport(ids);started=true;}
+      const message=`已重导 ${data.imported||ids.length} 个账号（同邮箱全部覆盖重置，不沿用旧授权）`+(data.errors?.length?`，${data.errors.length} 行格式有误未导入。`:"。")+(started?`已开始对全部 ${ids.length} 个账号从零重新授权。`:"已全部置为待授权，未自动启动。");
+      $("import-result")?.classList.add("is-info");text("import-result",message);$("import-dialog").close();notice(message);page=1;
     },"import-result");
   }
   async function openDetail(id) {
@@ -321,11 +327,14 @@
   }
   function openVerify(id) { const a=account(id);if(!a)return;verifyId=id;updateVerify();$("verify-dialog").showModal(); }
   function updateVerify() {
-    const a=account(verifyId);if(!a)return;const r=M.remedy(a), inProgress=active(a), done=a.status==="success";
-    text("verify-email",a.email);text("verify-reason",r.title);text("verify-instructions",r.text);const factorHint=$("factor-choice-hint"); if(factorHint) factorHint.hidden=!(["email_otp_required","manual_required"].includes(a.error_code));
-    text("verify-status",done?"已收到官方授权结果，登录成功。该账号结果已保存。":inProgress?`官方窗口处理中：${a.stage||"等待你完成验证"}。本轮手动验证窗口最多保留 10 分钟；请使用官方页面当前有效的验证码。`:anyRunning()?"当前有后台任务；点击下方按钮会先停止后台任务，再打开这个账号的官方验证窗口。":`当前：${M.label(a)}。点击下方按钮打开这个账号的官方窗口，最多等待 10 分钟。`);
-    $("verify-open").hidden=done;$("verify-open").disabled=!ready()||inProgress;text("verify-open",anyRunning()?"停止后台并打开验证窗口":"打开官方验证窗口");$("verify-check").disabled=!ready();
-    $("verify-next").hidden=!done;$("verify-next").disabled=!ready()||anyRunning()||!state.accounts.some((row)=>row.id!==a.id&&M.needsVerification(row));
+    const a=account(verifyId);if(!a)return;const r=M.remedy(a), done=a.status==="success";
+    const winInfo=(state?.manual_windows||{})[a.id];
+    text("verify-email",a.email);const factorHint=$("factor-choice-hint"); if(factorHint) factorHint.hidden=!(["email_otp_required","manual_required"].includes(a.error_code));
+    if(done){text("verify-reason","Codex 授权已成功");text("verify-instructions","已拿到官方 Codex 授权并保存，可直接导出 JSON，无需再做网页端登录。");}
+    else{text("verify-reason",winInfo?"独立验证窗口已打开":r.title);text("verify-instructions",(M.blockedEmail(a)||M.verificationHistory(a)?r.text+"\n":"")+(winInfo?"软件会在窗口里自动填写账号、密码和 2FA 并尝试收码；停在邮箱验证码或人机验证时，直接在窗口里操作即可。":"独立窗口模式：软件自动完成密码、2FA 和自动收码，你只需处理邮箱验证码或人机验证。只走 Codex 授权回调（回跳本机端口），不会跳网页版 Cloudflare 页面。"));}
+    text("verify-status",done?"授权结果已保存，可导出。":winInfo?`窗口已打开：${winInfo.message||a.stage||"正在处理"}。窗口最长保留 20 分钟；点击下方按钮可把原窗口切到桌面最前（不会重开或中断进度）。`:"点击下方按钮即可直接为此账号打开独立验证窗口——不会停止后台批量任务，也不影响你已经打开的其他窗口，可同时开多个号分别验证。");
+    $("verify-open").hidden=done;$("verify-open").disabled=!(connected&&state);text("verify-open",winInfo?"显示官方验证窗口（切到已打开的窗口，不中断）":"打开独立验证窗口（软件自动操作，不影响其他任务）");$("verify-check").disabled=!(connected&&state);
+    $("verify-next").hidden=!done;$("verify-next").disabled=!ready()||!state.accounts.some((row)=>row.id!==a.id&&M.needsVerification(row));
   }
   function nextVerify(exclude="") { const a=state?.accounts.find((row)=>row.id!==exclude&&M.needsVerification(row));if(a)openVerify(a.id);else notice("当前没有其他待验证账号。"); }
   async function stopBackgroundBeforeVisible() {
@@ -415,7 +424,7 @@
   on("close-detail","click",()=>$("detail-dialog").close());on("detail-action","click",()=>{const a=account(detailId);if(a){$("detail-dialog").close();return perform(a.id,M.remedy(a).kind);}});on("detail-edit","click",()=>{$("detail-dialog").close();openEdit(detailId);});
   on("copy-email-btn","click",async()=>{if(!navigator.clipboard?.writeText)throw new Error("浏览器不支持复制，请直接选择邮箱文字复制。");await navigator.clipboard.writeText(account(detailId)?.email||"");notice("已复制邮箱，没有复制密码或验证码。");});
   on("close-verify","click",()=>$("verify-dialog").close());on("verify-check","click",()=>act(async()=>{await refresh();notice(account(verifyId)?.status==="success"?"登录成功，结果已保存。":"已更新到最新结果；未完成时请继续官方窗口里的验证。");}));
-  on("verify-open","click",()=>act(async()=>{if(!verifyId||account(verifyId)?.status==="success")throw new Error("当前账号已完成或没有可验证状态。");await stopBackgroundBeforeVisible();await request("/api/run",{ids:[verifyId],workers:1,mode:"visible"});notice("已为这个账号打开官方验证窗口。按窗口要求完成，工作台会自动检查结果。其它后台任务已停止，不会混跑。");}));on("verify-next","click",()=>{const exclude=verifyId;$("verify-dialog").close();nextVerify(exclude);});
+  on("verify-open","click",()=>act(async()=>{if(!verifyId)throw new Error("请选择需要验证的账号。");if(account(verifyId)?.status==="success")throw new Error("此账号 Codex 授权已成功，可直接导出，无需重复验证。");const r=await request("/api/manual/open",{id:verifyId});notice(r.message||"已打开独立官方验证窗口，软件自动操作，你只需在需要时完成邮箱码或人机验证。");}));on("verify-next","click",()=>{const exclude=verifyId;$("verify-dialog").close();nextVerify(exclude);});
   on("close-edit","click",()=>$("edit-dialog").close());on("cancel-edit","click",()=>$("edit-dialog").close());on("edit-dialog","close",()=>{$("edit-password").value="";$("edit-totp").value="";editId="";});on("edit-password","input",renderControls);on("edit-totp","input",renderControls);
   on("save-edit","click",()=>act(async()=>{const body={id:editId};if($("edit-password").value)body.password=$("edit-password").value;if($("edit-totp").value.trim())body.totp_secret=$("edit-totp").value.trim();await request("/api/account/update",body);$("edit-dialog").close();notice("资料已保存，账号已回到待处理。点击“开始”后才会重新登录。");},"edit-result"));
   on("failure-export-btn","click",()=>{const rows=scoped().filter((a)=>["failed","needs_manual","cancelled"].includes(a.status)).map((a)=>({email:a.email,status:M.label(a),error_code:a.error_code||"",next_step:M.remedy(a).text,error:a.error||""}));if(!rows.length)throw new Error("当前范围没有需要处理的问题。");downloadBlob(new Blob([JSON.stringify(rows,null,2)],{type:"application/json;charset=utf-8"}),"账号问题清单.json");notice(`已下载 ${rows.length} 个账号的问题及下一步，不含密码、验证器密钥或 Token。`);});
@@ -439,18 +448,18 @@
  try {
   if(!document.head||document.getElementById('b-workbench-style'))return;
   const link=document.createElement('link');link.id='b-workbench-style';link.rel='stylesheet';
-  link.href='/static/workbench-b.css?v=verification-state-ux-1';
+  link.href='/static/workbench-b.css?v=3.6.12-count-consistency';
   link.addEventListener('load',()=>{
    if(document.getElementById('b-workbench-script'))return;
    const script=document.createElement('script');script.id='b-workbench-script';
-   script.src='/static/workbench-b.js?v=verification-state-ux-1';script.async=true;
+   script.src='/static/workbench-b.js?v=3.6.12-count-consistency';script.async=true;
    script.addEventListener('load',()=>{
     if(document.getElementById('b-color-script'))return;
     const color=document.createElement('script');color.id='b-color-script';
-    color.src='/static/workbench-color.js?v=verification-state-ux-1';color.async=true;document.head.appendChild(color);
+    color.src='/static/workbench-color.js?v=3.6.12-count-consistency';color.async=true;document.head.appendChild(color);
     if(!document.getElementById('b-liquid-script')){
      const glass=document.createElement('script');glass.id='b-liquid-script';
-     glass.src='/static/workbench-glass.js?v=verification-state-ux-1';glass.async=true;document.head.appendChild(glass);
+     glass.src='/static/workbench-glass.js?v=3.6.12-count-consistency';glass.async=true;document.head.appendChild(glass);
     }
    },{once:true});
    document.head.appendChild(script);

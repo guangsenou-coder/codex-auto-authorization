@@ -9,20 +9,29 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import html as _html
 import ipaddress
 import socket
 import json
 import math
 import re
 import time
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
+
+import os
+import threading
+from collections import deque
 
 import requests
 
 
 MAIL_HOST = 'hub.norelvia.com'
 ICMAIL_HOST = 'icmail.jipwo.com'
+ANTS_HOST = 'mail.antsgo.xyz'
+WD_HOST = 'api.wdmail.top'
 _ICMAIL_QUERY = re.compile(r'token=icm_[A-Za-z0-9_-]{16,256}')
+_ICMAIL_TOKEN_FULL = re.compile(r'icm_[A-Za-z0-9_-]{16,256}')
+_ICMAIL_CURSOR = re.compile(r'[0-9A-Za-z_-]{1,64}')
 _MAILBOX_ID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 MAX_RESPONSE_BYTES = 512 * 1024
 MAX_POLL_SECONDS = 45
@@ -69,12 +78,30 @@ def normalize_mail_code_url(value):
     return urlunsplit(('https', host, parts.path, parts.query, ''))
 
 
+_FAKE_IP_NETWORKS = (ipaddress.ip_network('198.18.0.0/15'),)
+
+
 def _public_destination(url):
-    """Reject localhost/private/link-local destinations before normal HTTPS I/O."""
+    """Reject localhost/private/link-local destinations before normal HTTPS I/O.
+
+    Local proxy TUN / fake-IP DNS (Clash/Mihomo default 198.18.0.0/15, RFC 2544
+    benchmarking space) maps public HTTPS domains to 198.18.x.x placeholders.
+    Those placeholders are never LAN hosts, and HTTPS certificate verification
+    (verify=True) plus hostname SNI still bind the TLS session to the real host.
+    RFC1918, loopback, CGNAT (100.64.0.0/10) and link-local addresses stay blocked.
+    """
     try:
         host = urlsplit(url).hostname
         addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        return bool(addresses) and all(ipaddress.ip_address(row[4][0]).is_global for row in addresses)
+        if not addresses:
+            return False
+        for row in addresses:
+            ip = ipaddress.ip_address(row[4][0])
+            if any(ip in net for net in _FAKE_IP_NETWORKS):
+                continue
+            if not ip.is_global:
+                return False
+        return True
     except (ValueError, OSError):
         return False
 
@@ -182,10 +209,27 @@ class MailCodeSession:
         self.started_at = time.time()
         self.last_reason = 'not_prepared'
         self._prepared = False
+        self._preparing = False
         self._baseline_hashes = set()
         self._baseline_ids = set()
         self._baseline_received = None
         self._mailbox_id = None
+        self._ants_baseline_ids = set()
+        self._wdmail_baseline_ids = set()
+        self._wdmail_checked_ids = set()
+        self._browser_preferred = False
+        self._b_pw = None
+        self._b_browser = None
+        self._b_ctx = None
+        self._b_page = None
+        self._b_net = deque(maxlen=20)
+        self._b_last_load = 0.0
+        self._b_last_click = 0.0
+        self._b_loaded_once = False
+        self._ants_checked_ids = set()
+        self._icmail_mode = None
+        self._icmail_baseline_cursors = set()
+        self._icmail_checked_cursors = set()
         self._used = False
         self._session = session
         self._owns_session = session is None
@@ -230,6 +274,14 @@ class MailCodeSession:
             if not self.url and self.last_reason != 'invalid_url':
                 self.last_reason = 'no_url'
             return None
+        if (urlsplit(self.url).hostname or '').lower() == ANTS_HOST:
+            return self._read_antsgo(local_deadline)
+        if (urlsplit(self.url).hostname or '').lower() == WD_HOST:
+            return self._read_wdmail(local_deadline)
+        if (urlsplit(self.url).hostname or '').lower() == ICMAIL_HOST:
+            return self._read_icmail(local_deadline)
+        if self._browser_preferred and self._owns_session:
+            return self._read_browser_page(local_deadline)
         response = None
         try:
             # The injected transport used by offline tests owns resolution.
@@ -238,22 +290,32 @@ class MailCodeSession:
                 return None
             session = self._transport()
             session.cookies.clear()
-            timeout = max(.1, min(4, remaining / 2))
+            timeout = max(.1, min(10, remaining / 2))
             response = session.get(self.url, timeout=(timeout, timeout),
                 allow_redirects=False, stream=True, verify=True,
                 headers={'Accept': 'application/json', 'Cache-Control': 'no-cache'})
             if response.status_code != 200:
                 self.last_reason = 'provider_unavailable'
+                if self._owns_session and response.status_code in (301, 302, 303, 307, 308, 403, 404):
+                    self._browser_preferred = True
+                    return self._read_browser_page(local_deadline)
                 return None
-            # No redirect is followed, even if it points to this same host.
+            # Redirects or HTML pages are opened by the real headless browser so
+            # JS rendering and public redirects behave just like user opening the link.
             if response.headers.get('Location'):
                 self.last_reason = 'provider_unavailable'
+                if self._owns_session:
+                    self._browser_preferred = True
+                    return self._read_browser_page(local_deadline)
                 return None
             content_type = response.headers.get('Content-Type', '').lower()
             is_json = 'application/json' in content_type or '+json' in content_type
             is_plain = content_type.split(';', 1)[0].strip() == 'text/plain'
             if not (is_json or is_plain):
                 self.last_reason = 'invalid_response'
+                if self._owns_session:
+                    self._browser_preferred = True
+                    return self._read_browser_page(local_deadline)
                 return None
             length = response.headers.get('Content-Length')
             if length and (not str(length).isdigit() or int(length) > MAX_RESPONSE_BYTES):
@@ -278,37 +340,20 @@ class MailCodeSession:
                 payload = _generic_payload(payload)
             if not isinstance(payload, dict):
                 self.last_reason = 'invalid_response'
+                if self._owns_session:
+                    self._browser_preferred = True
+                    return self._read_browser_page(local_deadline)
                 return None
             if not _recipient_matches(payload, self.expected_email):
                 self.last_reason = 'wrong_recipient'
                 return None
-            # icmail's observed contract is {code: "", mailbox_id: UUID} when
-            # empty, and a dedicated code field when available. mailbox_id is a
-            # stable mailbox identity, NOT a per-message id or a timestamp.
             mailbox_id = None
-            if urlsplit(self.url).hostname == ICMAIL_HOST:
-                mailbox_id = payload.get('mailbox_id')
-                if ('code' not in payload or not isinstance(mailbox_id, str)
-                        or not _MAILBOX_ID.fullmatch(mailbox_id)):
-                    self.last_reason = 'invalid_response'
-                    return None
-                mailbox_id = mailbox_id.casefold()
-                if (payload.get('error') not in (None, '', False)
-                        or ('success' in payload and payload['success'] is not True)):
-                    self.last_reason = 'provider_error'
-                    return None
-                if self._mailbox_id is not None and mailbox_id != self._mailbox_id:
-                    self.last_reason = 'wrong_recipient'
-                    return None
-                # Synthesize only the local status, never freshness evidence.
-                # A code without a received_at time still needs prepare()'s
-                # successful baseline and must differ from the baseline code.
-                payload = dict(payload)
-                if 'status' not in payload:
-                    payload['status'] = 'ready' if payload['code'] else 'waiting'
             status = payload.get('status')
             if not isinstance(status, str) or status.casefold() not in _READY | _WAITING:
                 self.last_reason = 'provider_error'
+                if self._owns_session and urlsplit(self.url).hostname != MAIL_HOST:
+                    self._browser_preferred = True
+                    return self._read_browser_page(local_deadline)
                 return None
             code = payload.get('code')
             # Preserve leading zeros; integers, body text or six-digit years
@@ -334,15 +379,740 @@ class MailCodeSession:
         except Exception:
             # HTTP exceptions embed bearer URLs. Never expose their text.
             self.last_reason = 'provider_unavailable'
+            if self._owns_session:
+                self._browser_preferred = True
+                return self._read_browser_page(local_deadline)
             return None
         finally:
             if response is not None:
                 response.close()
 
+    def _icmail_http_json(self, url, local_deadline, bearer=''):
+        """Bounded HTTPS GET returning (json_payload, status_code); never logs URLs/tokens."""
+        remaining = self._remaining(local_deadline)
+        if remaining <= 0:
+            return None, 0
+        response = None
+        try:
+            if self._owns_session and not _public_destination(url):
+                self.last_reason = 'provider_unavailable'
+                return None, 0
+            session = self._transport()
+            session.cookies.clear()
+            timeout = max(.2, min(10.0, remaining / 2))
+            headers = {'Accept': 'application/json', 'Cache-Control': 'no-cache'}
+            if bearer:
+                headers['Authorization'] = 'Bearer ' + bearer
+            response = session.get(url, timeout=(timeout, timeout),
+                allow_redirects=False, stream=True, verify=True, headers=headers)
+            status_code = response.status_code
+            if response.headers.get('Location'):
+                self.last_reason = 'provider_unavailable'
+                return None, status_code
+            if status_code != 200:
+                self.last_reason = 'provider_unavailable'
+                return None, status_code
+            content_type = response.headers.get('Content-Type', '').lower()
+            if 'application/json' not in content_type and '+json' not in content_type:
+                self.last_reason = 'invalid_response'
+                return None, status_code
+            length = response.headers.get('Content-Length')
+            if length and (not str(length).isdigit() or int(length) > MAX_RESPONSE_BYTES):
+                self.last_reason = 'invalid_response'
+                return None, status_code
+            chunks, size = [], 0
+            for chunk in response.iter_content(chunk_size=8192):
+                if self._remaining(local_deadline) <= 0:
+                    return None, status_code
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    self.last_reason = 'invalid_response'
+                    return None, status_code
+                chunks.append(chunk)
+            payload = json.loads(b''.join(chunks).decode('utf-8-sig'))
+            return payload, status_code
+        except Exception:
+            self.last_reason = 'provider_unavailable'
+            return None, 0
+        finally:
+            if response is not None:
+                response.close()
+
+    def _icmail_token(self):
+        try:
+            qs = parse_qs(urlsplit(self.url).query)
+            tok = (qs.get('token') or [''])[0]
+            return tok if _ICMAIL_TOKEN_FULL.fullmatch(tok) else ''
+        except Exception:
+            return ''
+
+    def _icmail_legacy_snapshot_from_payload(self, payload):
+        """Original /v1/code {code, mailbox_id} contract."""
+        if not isinstance(payload, dict):
+            self.last_reason = 'invalid_response'
+            return None
+        payload = _generic_payload(payload)
+        if not isinstance(payload, dict):
+            self.last_reason = 'invalid_response'
+            return None
+        mailbox_id = payload.get('mailbox_id')
+        if ('code' not in payload or not isinstance(mailbox_id, str)
+                or not _MAILBOX_ID.fullmatch(mailbox_id)):
+            self.last_reason = 'invalid_response'
+            return None
+        mailbox_id = mailbox_id.casefold()
+        if (payload.get('error') not in (None, '', False)
+                or ('success' in payload and payload['success'] is not True)):
+            self.last_reason = 'provider_error'
+            return None
+        if self._mailbox_id is not None and mailbox_id != self._mailbox_id:
+            self.last_reason = 'wrong_recipient'
+            return None
+        payload = dict(payload)
+        if 'status' not in payload:
+            payload['status'] = 'ready' if payload['code'] else 'waiting'
+        status = payload.get('status')
+        if not isinstance(status, str) or status.casefold() not in _READY | _WAITING:
+            self.last_reason = 'provider_error'
+            return None
+        code = payload.get('code')
+        if code not in (None, '') and (not isinstance(code, str) or not _CODE.fullmatch(code.strip())):
+            self.last_reason = 'ambiguous_code'
+            return None
+        code = code.strip() if isinstance(code, str) else ''
+        if status.casefold() in _WAITING and code:
+            self.last_reason = 'invalid_response'
+            return None
+        self._mailbox_id = mailbox_id
+        identity = payload.get('message_id', payload.get('id'))
+        identity = str(identity) if isinstance(identity, (str, int)) and not isinstance(identity, bool) else ''
+        retry = payload.get('retry_after', 2)
+        retry = max(1, min(10, float(retry))) if isinstance(retry, (int, float)) and not isinstance(retry, bool) and math.isfinite(retry) else 2
+        expires = payload.get('expires_in')
+        expired = isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires <= 0 and bool(code)
+        return {'code': code, 'id': identity, 'received': _timestamp(payload.get('received_at')),
+                'retry': retry, 'expired': expired}
+
+    def _read_icmail(self, local_deadline=None):
+        """Read icmail via official /v1/inbox/messages Bearer API (same as pickup page).
+
+        Legacy /v1/code returns {"code": ""} even when OTP mails exist in the inbox;
+        the pickup inbox API exposes every message with cursor + ISO received_at.
+        """
+        tok = self._icmail_token()
+        if self._icmail_mode == 'legacy' or not tok:
+            payload, _ = self._icmail_http_json(self.url, local_deadline)
+            return self._icmail_legacy_snapshot_from_payload(payload)
+
+        inbox_url = 'https://icmail.jipwo.com/v1/inbox/messages'
+        payload, _ = self._icmail_http_json(inbox_url, local_deadline, bearer=tok)
+        if isinstance(payload, dict) and isinstance(payload.get('messages'), list):
+            self._icmail_mode = 'inbox'
+            return self._icmail_inbox_snapshot(payload, local_deadline, tok)
+
+        # Legacy fallback contract (or old offline unit fixture returning {code, mailbox_id})
+        self._icmail_mode = 'legacy'
+        if payload is not None:
+            return self._icmail_legacy_snapshot_from_payload(payload)
+        legacy_payload, _ = self._icmail_http_json(self.url, local_deadline)
+        return self._icmail_legacy_snapshot_from_payload(legacy_payload)
+
+    def _icmail_inbox_snapshot(self, first_payload, local_deadline, tok):
+        inbox_email = str(first_payload.get('email') or '').strip().casefold()
+        if inbox_email and inbox_email != self.expected_email:
+            self.last_reason = 'wrong_recipient'
+            return None
+
+        messages = list(first_payload.get('messages') or [])
+        if self._preparing:
+            # Collect all inbox cursors as baseline so old codes are never reused
+            next_before = first_payload.get('next_before')
+            pages = 0
+            while next_before is not None and pages < 5 and self._remaining(local_deadline) > 2:
+                page_url = 'https://icmail.jipwo.com/v1/inbox/messages?' + urlencode({'before': next_before})
+                page_data, _ = self._icmail_http_json(page_url, local_deadline, bearer=tok)
+                if not isinstance(page_data, dict) or not isinstance(page_data.get('messages'), list):
+                    break
+                messages.extend(page_data['messages'])
+                next_before = page_data.get('next_before')
+                pages += 1
+            for m in messages:
+                if isinstance(m, dict) and m.get('cursor') is not None:
+                    self._icmail_baseline_cursors.add(str(m['cursor']))
+            return {'code': '', 'id': '', 'received': time.time(), 'retry': 2, 'expired': False}
+
+        now_wall = time.time()
+        candidates = []
+        for m in messages:
+            if not isinstance(m, dict) or m.get('cursor') is None:
+                continue
+            cid = str(m['cursor'])
+            if not _ICMAIL_CURSOR.fullmatch(cid):
+                continue
+            if cid in self._icmail_baseline_cursors or cid in self._icmail_checked_cursors:
+                continue
+            received = _timestamp(m.get('received_at'))
+            # Only consider codes received at/after this login session started (allow 30s clock skew)
+            if received is not None and (received < self.started_at - 30 or received > now_wall + 60):
+                self._icmail_checked_cursors.add(cid)
+                continue
+            subj = str(m.get('subject') or '').casefold()
+            if 'new sign-in' in subj or not ('code' in subj or 'verification' in subj or '验证码' in subj):
+                self._icmail_checked_cursors.add(cid)
+                continue
+            candidates.append((cid, received))
+
+        for cid, received in candidates[:3]:
+            if self._remaining(local_deadline) <= 1:
+                break
+            self._icmail_checked_cursors.add(cid)
+            detail_url = 'https://icmail.jipwo.com/v1/inbox/messages/' + cid
+            det, _ = self._icmail_http_json(detail_url, local_deadline, bearer=tok)
+            if not isinstance(det, dict):
+                continue
+            if det.get('body_status') not in (None, 'available'):
+                continue
+            raw_text = str(det.get('body') or '') + ' ' + str(det.get('body_html') or '')
+            clean = _html.unescape(re.sub(r'<[^>]+>', ' ', raw_text))
+            for zw in ('\u200b', '\u200c', '\u200d', '\u2060', '\ufeff'):
+                clean = clean.replace(zw, '')
+            found = set(re.findall(r'(?<![0-9])([0-9]{6})(?![0-9])', clean))
+            if len(found) == 1:
+                code = next(iter(found))
+                if _CODE.fullmatch(code):
+                    return {'code': code, 'id': cid, 'received': received if received is not None else now_wall,
+                            'retry': 2, 'expired': False}
+
+        return {'code': '', 'id': '', 'received': None, 'retry': 2, 'expired': False}
+
+    def _ants_http_get(self, url, local_deadline, accept):
+        """Bounded same-origin HTML fetch for antsgo mail pages; never exposes URLs."""
+        remaining = self._remaining(local_deadline)
+        if remaining <= 0:
+            return None
+        response = None
+        try:
+            if self._owns_session and not _public_destination(url):
+                self.last_reason = 'provider_unavailable'
+                return None
+            session = self._transport()
+            session.cookies.clear()
+            timeout = max(.5, min(10.0, remaining / 2))
+            response = session.get(url, timeout=(timeout, timeout),
+                allow_redirects=False, stream=True, verify=True,
+                headers={'Accept': accept, 'Cache-Control': 'no-cache'})
+            if response.status_code != 200 or response.headers.get('Location'):
+                self.last_reason = 'provider_unavailable'
+                return None
+            content_type = response.headers.get('Content-Type', '').lower()
+            base_type = content_type.split(';', 1)[0].strip()
+            if base_type not in ('text/html', 'application/xhtml+xml'):
+                self.last_reason = 'invalid_response'
+                return None
+            length = response.headers.get('Content-Length')
+            if length and (not str(length).isdigit() or int(length) > MAX_RESPONSE_BYTES):
+                self.last_reason = 'invalid_response'
+                return None
+            chunks, size = [], 0
+            for chunk in response.iter_content(chunk_size=8192):
+                if self._remaining(local_deadline) <= 0:
+                    return None
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    self.last_reason = 'invalid_response'
+                    return None
+                chunks.append(chunk)
+            return b''.join(chunks).decode('utf-8-sig')
+        except Exception:
+            self.last_reason = 'provider_unavailable'
+            return None
+        finally:
+            if response is not None:
+                response.close()
+
+    @staticmethod
+    def _clean_ants_text(raw):
+        text = _html.unescape(re.sub(r'<[^>]+>', ' ', raw or ''))
+        for zw in ('\u200b', '\u200c', '\u200d', '\u2060', '\ufeff'):
+            text = text.replace(zw, '')
+        return re.sub(r'\s+', ' ', text).strip()
+
+    @classmethod
+    def _looks_like_ants_code_mail(cls, subject, sender):
+        s, snd = subject.casefold(), sender.casefold()
+        non_code = ('new sign-in', 'sign-in to', 'chào mừng', 'welcome',
+                    'kế hoạch', 'receipt', 'invoice', 'payment', 'billing')
+        if any(k in s for k in non_code):
+            return False
+        return ('openai' in snd or any(k in s for k in ('code', 'verification', '验证码', 'mã', '認証', 'コード')))
+
+    @classmethod
+    def _extract_ants_code(cls, html_text, subject):
+        pre_blocks = re.findall(r'<pre\b[^>]*>([\s\S]*?)</pre>', html_text, re.I)
+        body = cls._clean_ants_text(' '.join(pre_blocks)) if pre_blocks else cls._clean_ants_text(html_text)
+        candidates = set()
+        # 1) Standalone 6-digit code in subject
+        candidates.update(re.findall(r'(?<![0-9])([0-9]{6})(?![0-9])', cls._clean_ants_text(subject)))
+        # 2) Body contexts: explicit code keywords or short dedicated code line
+        for kw in ('verification code', 'code', '验证码', 'verification', 'mã xác', 'mã'):
+            for m in re.finditer(re.escape(kw), body, re.I):
+                window = body[max(0, m.start() - 12):m.end() + 80]
+                for num in re.findall(r'(?<![0-9])([0-9]{6})(?![0-9])', window):
+                    candidates.add(num)
+                # Support digit-by-digit spacing such as 1 2 3 4 5 6 or 123 456
+                for grp in re.findall(r'(?:[0-9][ \t.]*?){6}', window):
+                    digits = re.sub(r'\D', '', grp)
+                    if len(digits) == 6:
+                        candidates.add(digits)
+        # Only accept an unambiguous single code
+        if len(candidates) == 1:
+            code = next(iter(candidates))
+            if _CODE.fullmatch(code):
+                return code
+        return ''
+
+    def _wdmail_api_url(self):
+        parts = urlsplit(self.url)
+        qs = parse_qs(parts.query)
+        e_val = (qs.get('e') or [''])[0]
+        if not e_val:
+            # Maybe f=json already present or email passed directly
+            e_val = (qs.get('email') or [''])[0]
+        if not e_val:
+            return ''
+        return 'https://api.wdmail.top/m?' + urlencode({'f': 'json', 'e': e_val})
+
+    def _wdmail_http_json(self, url, local_deadline):
+        remaining = self._remaining(local_deadline)
+        if remaining <= 0:
+            return None
+        response = None
+        try:
+            if self._owns_session and not _public_destination(url):
+                self.last_reason = 'provider_unavailable'
+                return None
+            session = self._transport()
+            session.cookies.clear()
+            timeout = max(.5, min(10.0, remaining / 2))
+            response = session.get(url, timeout=(timeout, timeout),
+                allow_redirects=False, stream=True, verify=True,
+                headers={'Accept': 'application/json', 'Cache-Control': 'no-cache',
+                         'User-Agent': 'Mozilla/5.0'})
+            if response.status_code != 200 or response.headers.get('Location'):
+                self.last_reason = 'provider_unavailable'
+                return None
+            content_type = response.headers.get('Content-Type', '').lower()
+            if 'json' not in content_type:
+                self.last_reason = 'invalid_response'
+                return None
+            length = response.headers.get('Content-Length')
+            if length and (not str(length).isdigit() or int(length) > MAX_RESPONSE_BYTES):
+                self.last_reason = 'invalid_response'
+                return None
+            chunks, size = [], 0
+            for chunk in response.iter_content(chunk_size=8192):
+                if self._remaining(local_deadline) <= 0:
+                    return None
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    self.last_reason = 'invalid_response'
+                    return None
+                chunks.append(chunk)
+            return json.loads(b''.join(chunks).decode('utf-8-sig'))
+        except Exception:
+            self.last_reason = 'provider_unavailable'
+            return None
+        finally:
+            if response is not None:
+                response.close()
+
+    @staticmethod
+    def _wdmail_extract_code(subject, body):
+        raw = _html.unescape(str(body or ''))
+        # Strip <style>/<script> first, then tags
+        raw = re.sub(r'<(?:script|style)\b[^>]*>[\s\S]*?</(?:script|style)>', ' ', raw, flags=re.I)
+        raw = _html.unescape(re.sub(r'<[^>]+>', ' ', raw))
+        text = subject + '\n' + re.sub(r'\s+', ' ', raw)
+        # Remove URLs and long alphanumeric tokens so tracking links never yield false 6-digit codes
+        text = re.sub(r'https?://\S+', ' ', text, flags=re.I)
+        text = re.sub(r'\b(?=\w*\d)(?=\w*[A-Za-z])\w{7,}\b', ' ', text)
+        kw = re.compile(
+            r'(?:verification\s*code|login\s*code|security\s*code|one[- ]time\s*code|your\s*code|code\s*(?:is|:)|enter\s*this\s*code|验证码(?:是|为|：|:)?|校验码)\D{0,15}([0-9]{6})(?![0-9])',
+            re.I)
+        m = kw.search(text)
+        if m:
+            return m.group(1)
+        m2 = re.search(r'(?<![0-9])([0-9]{6})(?![0-9])', text)
+        return m2.group(1) if m2 else ''
+
+    # ------------------------------------------------------------------
+    # Universal browser mail reader ("open the link and read the code")
+    # Runs only for real network sessions (_owns_session); offline tests
+    # injecting a fake HTTP session never start a browser.
+    # ------------------------------------------------------------------
+    def _close_browser_quietly(self):
+        for obj, meth in ((self._b_ctx, 'close'), (self._b_browser, 'close')):
+            try:
+                if obj is not None:
+                    getattr(obj, meth)()
+            except Exception:
+                pass
+        try:
+            if self._b_pw is not None:
+                self._b_pw.stop()
+        except Exception:
+            pass
+        self._b_ctx = None
+        self._b_browser = None
+        self._b_pw = None
+        self._b_page = None
+        self._b_loaded_once = False
+        self._b_last_load = 0.0
+
+    def _on_b_response(self, resp):
+        # Never call blocking Playwright methods inside event callbacks.
+        try:
+            self._b_net.append(resp)
+        except Exception:
+            pass
+
+    def _ensure_browser(self):
+        if self._b_page is not None:
+            try:
+                if not self._b_page.is_closed():
+                    return
+            except Exception:
+                pass
+        self._close_browser_quietly()
+        import contextlib
+        try:
+            from oauth_flow import browser_spawn_guard as _bsg
+        except Exception:
+            _bsg = contextlib.nullcontext
+        from playwright.sync_api import sync_playwright
+        with _bsg():
+            self._b_pw = sync_playwright().start()
+        chrome_exe = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
+        if not os.path.exists(chrome_exe):
+            chrome_exe = r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'
+        args = [
+            '--disable-blink-features=AutomationControlled',
+            '--no-first-run', '--no-default-browser-check',
+            '--disable-quic', '--disable-sync',
+        ]
+        launch_kw = dict(headless=True, args=args)
+        if os.path.exists(chrome_exe):
+            launch_kw['executable_path'] = chrome_exe
+        try:
+            with _bsg():
+                self._b_browser = self._b_pw.chromium.launch(**launch_kw)
+        except Exception:
+            self._close_browser_quietly()
+            raise
+        ver = str(getattr(self._b_browser, 'version', '') or '131.0.0.0')
+        ua = f'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36'
+        self._b_ctx = self._b_browser.new_context(
+            user_agent=ua, locale='zh-CN', viewport={'width': 1280, 'height': 900},
+        )
+        self._b_page = self._b_ctx.new_page()
+        self._b_page.on('response', self._on_b_response)
+        self._b_loaded_once = False
+
+    def _browser_open_url(self, force=False):
+        page = self._b_page
+        if not self._b_loaded_once or force:
+            page.goto(self.url, wait_until='domcontentloaded', timeout=20000)
+            self._b_loaded_once = True
+            self._b_last_load = time.time()
+            page.wait_for_timeout(1800)
+            return
+
+    def _browser_click_refresh(self):
+        now = time.monotonic()
+        if now - self._b_last_click < 6:
+            return False
+        rx = re.compile(
+            r'^(?:获取验证码|获取邮件|获取邮箱|提取验证码|取码|查询|查询邮件|查收邮件|刷新|刷新邮件|刷新列表|'
+            r'检查新邮件|读取邮件|同步|Receive|Get Code|Get Mail|Check Mail|Refresh|Reload|Fetch|Update)$', re.I)
+        try:
+            for el in self._b_page.locator('button, a, [role="button"], input[type="button"], input[type="submit"]').all():
+                try:
+                    if not el.is_visible() or not el.is_enabled():
+                        continue
+                    label = (el.inner_text(timeout=300) or '').strip()
+                    if not label:
+                        label = (el.get_attribute('value') or el.get_attribute('title') or '').strip()
+                    if rx.fullmatch(label):
+                        el.click(timeout=1500)
+                        self._b_last_click = now
+                        self._b_page.wait_for_timeout(2000)
+                        self._b_last_load = time.time()
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _clean_mail_text(raw):
+        s = _html.unescape(str(raw or ''))
+        s = re.sub(r'<(?:script|style)\b[^>]*>[\s\S]*?</(?:script|style)>', ' ', s, flags=re.I)
+        s = _html.unescape(re.sub(r'<[^>]+>', ' ', s))
+        s = re.sub(r'https?://\S+', ' ', s, flags=re.I)
+        s = re.sub(r'\S+@\S+', ' ', s)
+        s = re.sub(r'\d{4}[-/]\d{1,2}[-/]\d{1,2}', ' ', s)
+        s = re.sub(r'\d{1,2}:\d{2}(?::\d{2})?', ' ', s)
+        # Join 6 digits split across separate spans ("1 2 3 4 5 6")
+        s = re.sub(r'(?<!\d)((?:\d[\s\u00a0]+){5}\d)(?!\s*\d)',
+                   lambda m: re.sub(r'\s+', '', m.group(1)), s)
+        return re.sub(r'[ \t\u00a0]+', ' ', s)
+
+    def _browser_candidates(self, include_weak=False):
+        parts = []
+        try:
+            parts.append(self._b_page.locator('body').inner_text(timeout=3000))
+        except Exception:
+            pass
+        for resp in list(self._b_net)[-12:]:
+            try:
+                ct = (resp.headers.get('content-type') or '').lower()
+                if 'json' not in ct and 'text' not in ct:
+                    continue
+                txt = resp.text()
+                if txt and len(txt) <= 200000:
+                    parts.append(txt)
+            except Exception:
+                pass
+        text = self._clean_mail_text('\n'.join(parts))
+        scored = []
+        seen = set()
+        for m in re.finditer(r'(?<!\d)(\d{6})(?!\d)', text):
+            code = m.group(1)
+            if code in seen:
+                continue
+            ctx = text[max(0, m.start() - 90):m.end() + 90].lower()
+            score = 0
+            if re.search(r'login\s*code|verification\s*code|security\s*code|temporary.*login.*code|'
+                         r'one[- ]time\s*(?:code|password)|passcode|code\s*(?:is|:)|enter\s*this\s*code|'
+                         r'验证码|校验码|动态密码|登录码', ctx):
+                score += 12
+            if 'openai' in ctx or 'chatgpt' in ctx:
+                score += 5
+            if re.search(r'订单|金额|amount|order\s*(?:id|no)|手机号', ctx):
+                score -= 8
+            if include_weak or score >= 12:
+                seen.add(code)
+                scored.append((score, code))
+        scored.sort(key=lambda x: -x[0])
+        return [c for _, c in scored]
+
+    def _read_browser_page(self, local_deadline=None):
+        try:
+            if self._owns_session and not _public_destination(self.url):
+                self.last_reason = 'provider_unavailable'
+                return None
+            self._ensure_browser()
+            if self._preparing:
+                self._browser_open_url(force=True)
+                self._browser_click_refresh()
+                # Block every 6-digit number currently visible on page as baseline
+                raw_txt = ''
+                try:
+                    raw_txt = self._b_page.locator('body').inner_text(timeout=3000)
+                except Exception:
+                    pass
+                clean = self._clean_mail_text(raw_txt)
+                for c in re.findall(r'(?<!\d)(\d{6})(?!\d)', clean):
+                    self._baseline_hashes.add(_digest(c))
+                self.last_reason = 'baseline_ready'
+                return {'code': '', 'id': 'br_base', 'received': time.time(), 'retry': 4, 'expired': False}
+
+            # Poll mode: inspect current DOM first; refresh or click fetch when needed
+            if not self._b_loaded_once:
+                self._browser_open_url(force=True)
+            codes = self._browser_candidates(include_weak=False)
+            fresh = [c for c in codes if _digest(c) not in self._baseline_hashes]
+            if not fresh:
+                clicked = self._browser_click_refresh()
+                if time.time() - self._b_last_load > 6:
+                    try:
+                        self._b_page.goto(self.url, wait_until='domcontentloaded', timeout=15000)
+                        self._b_last_load = time.time()
+                        self._b_page.wait_for_timeout(1800)
+                    except Exception:
+                        pass
+                codes = self._browser_candidates(include_weak=False)
+                fresh = [c for c in codes if _digest(c) not in self._baseline_hashes]
+
+            if fresh:
+                best = fresh[0]
+                self.last_reason = 'code_ready'
+                return {'code': best, 'id': 'br_' + _digest(best).hex()[:16],
+                        'received': time.time(), 'retry': 4, 'expired': False}
+            self.last_reason = 'browser_waiting'
+            return {'code': '', 'id': '', 'received': None, 'retry': 4, 'expired': False}
+        except Exception as exc:
+            self.last_reason = 'browser_error'
+            try:
+                import traceback as _tb
+                last = _tb.extract_tb(exc.__traceback__)[-1]
+                self.last_error_detail = f'{type(exc).__name__}@{last.lineno}'
+            except Exception:
+                self.last_error_detail = type(exc).__name__
+            self._close_browser_quietly()
+            return {'code': '', 'id': '', 'received': None, 'retry': 3, 'expired': False}
+
+    def _read_wdmail(self, local_deadline=None):
+        """Read api.wdmail.top via its official ?f=json inbox API with baseline message-id dedup."""
+        api_url = self._wdmail_api_url()
+        if not api_url:
+            self.last_reason = 'invalid_url'
+            return None
+        payload = self._wdmail_http_json(api_url, local_deadline)
+        if not isinstance(payload, dict):
+            return None
+        if payload.get('code') != 0 or not isinstance(payload.get('data'), dict):
+            self.last_reason = 'provider_error'
+            return None
+        data = payload['data']
+        if not _recipient_matches(data, self.expected_email):
+            self.last_reason = 'wrong_recipient'
+            return None
+        raw_msgs = data.get('messages')
+        if not isinstance(raw_msgs, list):
+            self.last_reason = 'invalid_response'
+            return None
+
+        rows = []
+        for item in raw_msgs[:50]:
+            if isinstance(item, str):
+                item = {'body': item}
+            if not isinstance(item, dict):
+                continue
+            def g(*keys):
+                for k in keys:
+                    v = item.get(k)
+                    if isinstance(v, str) and v:
+                        return v
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and v:
+                        return str(v)
+                return ''
+            subject = g('subject', 'title', 'Subject')
+            sender = g('from', 'sender', 'from_address', 'fromAddress', 'From')
+            parts_text = [g('text', 'plain', 'text_body', 'body_text', 'preview', 'snippet')]
+            body_raw = item.get('body')
+            if isinstance(body_raw, str):
+                parts_text.append(body_raw)
+            elif isinstance(body_raw, dict):
+                parts_text.append(g('text', 'plain') or '')
+            for hk in ('html', 'html_body', 'body_html', 'content', 'Content'):
+                hv = item.get(hk)
+                if isinstance(hv, str) and hv:
+                    parts_text.append(hv)
+            content = '\n'.join(x for x in parts_text if x)
+            date_raw = ''
+            for dk in ('received_at', 'receivedAt', 'date', 'created_at', 'createdAt', 'timestamp', 'time', 'Date'):
+                dv = item.get(dk)
+                if isinstance(dv, (str, int, float)) and not isinstance(dv, bool) and dv not in ('', 0):
+                    date_raw = dv
+                    break
+            ts = _timestamp(date_raw)
+            if ts is None and isinstance(date_raw, str):
+                try:
+                    from email.utils import parsedate_to_datetime
+                    ts = parsedate_to_datetime(date_raw).timestamp()
+                except Exception:
+                    ts = None
+            mid = g('id', 'message_id', 'messageId', 'mid', 'uid', 'uuid')
+            if not mid:
+                mid = hashlib.sha256((subject + '|' + sender + '|' + str(date_raw) + '|' + content[:200]).encode('utf-8', errors='ignore')).hexdigest()[:32]
+            rows.append({'id': mid, 'subject': subject, 'sender': sender, 'body': content, 'received': ts})
+
+        if self._preparing:
+            self._wdmail_baseline_ids.update(r['id'] for r in rows)
+            self.last_reason = 'baseline_ready'
+            return {'code': '', 'id': '', 'received': time.time(), 'retry': 4, 'expired': False}
+
+        fresh = [r for r in rows if r['id'] not in self._wdmail_baseline_ids and r['id'] not in self._wdmail_checked_ids]
+        # Newest first when timestamps exist
+        fresh.sort(key=lambda r: (r['received'] is not None, r['received'] or 0), reverse=True)
+        for r in fresh[:8]:
+            self._wdmail_checked_ids.add(r['id'])
+            blob = (r['sender'] + ' ' + r['subject']).lower()
+            if not any(k in blob for k in ('openai', 'chatgpt', 'verification', 'verify', 'code', '验证码', '验证', 'sign')):
+                continue
+            code = self._wdmail_extract_code(r['subject'], r['body'])
+            if code and _CODE.fullmatch(code):
+                self.last_reason = 'code_ready'
+                return {'code': code, 'id': r['id'], 'received': r['received'] or time.time(), 'retry': 3, 'expired': False}
+        return {'code': '', 'id': '', 'received': None, 'retry': 4, 'expired': False}
+
+    def _read_antsgo(self, local_deadline=None):
+        """Read mail.antsgo.xyz HTML inbox by unique deliveryId baseline."""
+        try:
+            parts = urlsplit(self.url)
+            qs = parse_qs(parts.query)
+            code_val = (qs.get('code') or [''])[0]
+            mail_val = (qs.get('mail') or [''])[0]
+        except Exception:
+            code_val = mail_val = ''
+        if not code_val or not mail_val:
+            self.last_reason = 'invalid_url'
+            return None
+        history_url = 'https://mail.antsgo.xyz/history?' + urlencode({'code': code_val, 'mail': mail_val})
+        page = self._ants_http_get(history_url, local_deadline, 'text/html,application/xhtml+xml')
+        if page is None:
+            return None
+        rows = []
+        nav_m = re.search(r'<nav\b[^>]*class="[^"]*\bmessage-list\b[^"]*"[^>]*>([\s\S]*?)</nav>', page, re.I)
+        nav_html = nav_m.group(1) if nav_m else page
+        for a_m in re.finditer(r'<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>', nav_html, re.I):
+            href = _html.unescape(a_m.group(1))
+            inner = a_m.group(2)
+            id_m = re.search(r'(?:[?&])deliveryId=([0-9a-fA-F]{16,128})', href)
+            if not id_m:
+                continue
+            rid = id_m.group(1).lower()
+
+            def span_text(cls_name):
+                sm = re.search(r'<span\b[^>]*class="[^"]*\b' + cls_name + r'\b[^"]*"[^>]*>([\s\S]*?)</span>', inner, re.I)
+                return self._clean_ants_text(sm.group(1)) if sm else ''
+
+            rows.append({'id': rid, 'href': href,
+                         'subject': span_text('message-subject'),
+                         'sender': span_text('message-sender')})
+        if self._preparing:
+            self._ants_baseline_ids.update(r['id'] for r in rows)
+            self.last_reason = 'baseline_ready'
+            return {'code': '', 'id': '', 'received': time.time(), 'retry': 4, 'expired': False}
+
+        fresh_rows = [r for r in rows
+                      if r['id'] not in self._ants_baseline_ids and r['id'] not in self._ants_checked_ids]
+        for row in fresh_rows[:5]:
+            if self._remaining(local_deadline) <= 1:
+                break
+            self._ants_checked_ids.add(row['id'])
+            if not self._looks_like_ants_code_mail(row['subject'], row['sender']):
+                continue
+            detail_url = urljoin('https://mail.antsgo.xyz', row['href'])
+            detail = self._ants_http_get(detail_url, local_deadline, 'text/html')
+            if detail is None:
+                continue
+            code = self._extract_ants_code(detail, row['subject'])
+            if code:
+                self.last_reason = 'code_ready'
+                return {'code': code, 'id': row['id'], 'received': time.time(), 'retry': 3, 'expired': False}
+        return {'code': '', 'id': '', 'received': None, 'retry': 4, 'expired': False}
+
     def prepare(self):
         if self._used or self._closed:
             return False
-        snapshot = self._read()
+        self._preparing = True
+        try:
+            snapshot = self._read()
+        finally:
+            self._preparing = False
         if snapshot is None:
             return False
         self._prepared = True
@@ -403,10 +1173,15 @@ class MailCodeSession:
                 self.last_reason = 'no_fresh_code'
             return None
         finally:
-            self.close()
+            # Keep the session and its baseline alive after a timed-out round so
+            # the caller may poll again within the same login session. Only close
+            # once a code has been consumed; outer authorize flow always calls close().
+            if self._used:
+                self.close()
 
     def close(self):
         if self._session is not None and self._owns_session and not self._closed:
             self._session.close()
+        self._close_browser_quietly()
         self._closed = True
 

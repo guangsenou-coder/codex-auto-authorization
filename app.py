@@ -35,6 +35,8 @@ def create_app(runtime_root=None, *, cipher=None, keys=None, authorizer=None, we
     manager = BatchManager(store, authorizer, get_system_proxy())
     from web_checks import WebCheckManager
     web_manager = WebCheckManager(store, checker=web_checker, proxy_url=get_system_proxy())
+    from manual_windows import ManualWindowManager
+    manual_window_manager = ManualWindowManager(store, proxy_url=get_system_proxy(), max_windows=8, timeout_seconds=1200)
     dispatch_lock = threading.RLock()
     app = Flask(__name__, template_folder=str(SOURCE_ROOT / 'templates'), static_folder=str(SOURCE_ROOT / 'static'))
     app.secret_key = keys['session_secret']
@@ -43,6 +45,7 @@ def create_app(runtime_root=None, *, cipher=None, keys=None, authorizer=None, we
     app.extensions['account_store'] = store
     app.extensions['batch_manager'] = manager
     app.extensions['web_check_manager'] = web_manager
+    app.extensions['manual_window_manager'] = manual_window_manager
     def display_accounts():
         from exporters import plan_metadata
         accounts = store.list_accounts()
@@ -157,21 +160,35 @@ def create_app(runtime_root=None, *, cipher=None, keys=None, authorizer=None, we
         summary['business_prolite_excluded'] = sum(a['status'] == 'success' and a['export_reason'] == 'excluded_business_prolite' for a in accounts)
         return jsonify(ok=True, accounts=accounts, summary=summary, csrf_token=session['csrf'],
                        formats=FORMATS, version=APP_VERSION, concurrency_default='auto',
-                       web_checks=web_manager.results(), web_queue=web_manager.snapshot(), **queue_state)
+                       web_checks=web_manager.results(), web_queue=web_manager.snapshot(),
+                       manual_windows=manual_window_manager.snapshot(), **queue_state)
 
     @app.post('/api/import')
     def import_accounts():
-        records, errors = parse_accounts(json_body().get('text', ''))
-        return import_parsed(records, errors)
+        data = json_body()
+        records, errors = parse_accounts(data.get('text', ''))
+        return import_parsed(records, errors,
+                             reauth_all=bool(data.get('reauth_all')),
+                             clear_unlisted=bool(data.get('clear_unlisted')))
 
-    def import_parsed(records, errors, source_name=None):
+    def import_parsed(records, errors, source_name=None, reauth_all=False, clear_unlisted=False):
         with manager.lock:
-            before = {row['id'] for row in store.list_accounts()}
-            imported, skipped = store.import_accounts(records)
-            imported_ids = [row['id'] for row in store.list_accounts() if row['id'] not in before]
-        store.add_event('', f'导入 {imported} 个账号，跳过重复 {skipped} 个；未自动启动授权')
+            if manager.snapshot()['running']:
+                raise ValueError('当前已有授权队列运行中，请先停止或等待完成后再重新导入')
+            if reauth_all:
+                imported, skipped, imported_ids, created, updated = store.reimport_accounts(
+                    records, clear_unlisted=clear_unlisted)
+            else:
+                before = {row['id'] for row in store.list_accounts()}
+                imported, skipped = store.import_accounts(records)
+                imported_ids = [row['id'] for row in store.list_accounts() if row['id'] not in before]
+        if reauth_all:
+            store.add_event('', f'全新重导 {imported} 个账号（新增 {created}、覆盖重置 {updated}），全部置为待重新授权')
+        else:
+            store.add_event('', f'导入 {imported} 个账号，跳过重复 {skipped} 个；未自动启动授权')
         return jsonify(ok=True, imported=imported, skipped=skipped, errors=errors,
-                       detected=len(records), imported_ids=imported_ids, source_name=source_name)
+                       detected=len(records), imported_ids=imported_ids, source_name=source_name,
+                       reauth_all=bool(reauth_all))
 
     def uploaded_records():
         upload = request.files.get('file')
@@ -207,7 +224,10 @@ def create_app(runtime_root=None, *, cipher=None, keys=None, authorizer=None, we
     @app.post('/api/import-file')
     def import_file():
         records, errors, source_name = uploaded_records()
-        return import_parsed(records, errors, source_name)
+        form = request.form
+        reauth_all = str(form.get('reauth_all', '')).lower() in ('1', 'true', 'yes')
+        clear_unlisted = str(form.get('clear_unlisted', '')).lower() in ('1', 'true', 'yes')
+        return import_parsed(records, errors, source_name, reauth_all=reauth_all, clear_unlisted=clear_unlisted)
 
     @app.post('/api/account/update')
     def update_account():
@@ -225,6 +245,29 @@ def create_app(runtime_root=None, *, cipher=None, keys=None, authorizer=None, we
                                   totp_secret=data.get('totp_secret'))
         return jsonify(ok=True, message='资料已安全保存，账号已回到待处理；没有自动登录')
 
+    @app.post('/api/manual/open')
+    def open_manual_window():
+        data = json_body()
+        account_id = data.get('id')
+        if not isinstance(account_id, str) or not account_id:
+            raise ValueError('请选择需要打开验证窗口的账号')
+        account_row = next((r for r in store.list_accounts() if r['id'] == account_id), None)
+        if account_row is None:
+            raise ValueError('账号不存在，请刷新列表')
+        if account_row['status'] == 'success':
+            return jsonify(ok=True, reused=False, already_success=True,
+                           message='此账号 Codex 授权已经成功并保存，无需重复验证，可直接导出。')
+        queue_now = manager.snapshot()
+        if queue_now.get('running') and account_id in (queue_now.get('active_ids') or []):
+            raise ValueError('这个账号正在批量队列里自动登录中，等它这一轮跑完再单独开窗口；其他未在跑的账号现在可以直接开窗口。')
+        result = manual_window_manager.open(account_id)
+        return jsonify(**result)
+
+    @app.post('/api/manual/close')
+    def close_manual_window():
+        result = manual_window_manager.close(json_body().get('id'))
+        return jsonify(**result)
+
     @app.post('/api/run')
     def run():
         data = json_body()
@@ -237,7 +280,7 @@ def create_app(runtime_root=None, *, cipher=None, keys=None, authorizer=None, we
             if web_state['running']:
                 if requested is None or not isinstance(requested, list) or set(requested) & set(web_state.get('task_ids', [])):
                     raise ValueError('所选账号正在检查网页版；请等待完成，或选择其他账号')
-            count = manager.start(data.get('ids'), data.get('workers', 1 if mode == 'visible' else 'auto'), mode=mode)
+            count = manager.start(data.get('ids'), data.get('workers', 1 if mode == 'visible' else 'auto'), mode=mode, force=bool(data.get('force')))
         label = '后台授权队列（不弹出浏览器窗口）' if mode == 'background' else '所选账号的可见授权窗口'
         concurrency = manager.snapshot()
         return jsonify(ok=True, count=count, workers=concurrency['workers'],

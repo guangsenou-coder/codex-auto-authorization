@@ -23,12 +23,17 @@ def diagnostic_hint(value):
         return ''
     stage_key = value.get('stage')
     heading_key = value.get('heading_category')
+    if value.get('password_rejected') is True:
+        return '（复核位置：登录密码页已提交密码，官网明确返回账号或密码错误提示）'
     stage = {'before_password': '尚未提交密码', 'after_password': '密码已提交',
              'after_totp': '验证器动态码已提交'}.get(stage_key if isinstance(stage_key, str) else '')
     heading = {'authenticator': '当前是验证器页面', 'email': '当前需要邮箱验证码',
                'sms': '当前需要短信验证码', 'security_confirmation': '当前需要安全确认',
                'other': '当前步骤未能明确识别'}.get(heading_key if isinstance(heading_key, str) else '')
     parts = [part for part in (stage, heading) if part]
+    etype = value.get('exception_type')
+    if isinstance(etype, str) and __import__('re').fullmatch(r'[A-Za-z_]{3,40}', etype):
+        parts.append('内部异常：' + etype)
     return '（复核位置：' + '；'.join(parts) + '）' if parts else ''
 
 
@@ -60,7 +65,7 @@ class BatchManager:
         self._pool_shutdown = False
         self.queue_error = ''
 
-    def start(self, ids=None, workers='auto', mode='background'):
+    def start(self, ids=None, workers='auto', mode='background', force=False):
         worker_mode = validate_worker_request(workers)
         if ids is not None and (not isinstance(ids, list) or any(not isinstance(v, str) for v in ids)):
             raise ValueError('账号选择格式错误')
@@ -89,14 +94,18 @@ class BatchManager:
         rows, pool = [], None
         try:
             selected = set(ids or [])
-            rows = [a for a in self.store.list_accounts()
-                    if a['status'] in ('pending', 'failed', 'cancelled', 'needs_manual')
-                    and (a.get('error_code') != 'account_deactivated' or mode == 'visible')
-                    and (mode == 'visible' or a.get('error_code') != 'email_otp_required'
-                         or bool(a.get('has_mail_code')))
-                    and (not selected or a['id'] in selected)]
+            if force and ids is not None:
+                rows = [a for a in self.store.list_accounts()
+                        if a['id'] in selected and a['status'] != 'running']
+            else:
+                rows = [a for a in self.store.list_accounts()
+                        if a['status'] in ('pending', 'failed', 'cancelled', 'needs_manual')
+                        and (a.get('error_code') != 'account_deactivated' or mode == 'visible')
+                        and (mode == 'visible' or a.get('error_code') != 'email_otp_required'
+                             or bool(a.get('has_mail_code')))
+                        and (not selected or a['id'] in selected)]
             if not rows:
-                raise ValueError('没有可自动处理的账号；成功、已停用及缺少收码方式的邮箱验证账号不会自动重试')
+                raise ValueError('所选账号正在运行中或不存在，无法重新授权' if force else '没有可自动处理的账号；成功、已停用及缺少收码方式的邮箱验证账号不会自动重试')
             effective_workers = resolve_workers(workers, len(rows))
             with self.lock:
                 self.workers = effective_workers
@@ -224,6 +233,11 @@ class BatchManager:
             # mode; no fingerprint/UA or security checks are overridden.
             options = {'headless': False, 'background_window': mode == 'background',
                        'manual_wait': mode == 'visible'}
+            # Give mail-configured background logins enough session budget for
+            # multi-round mailbox polling so a slow email does not trigger a
+            # wasteful second full login via the 180s loop timeout.
+            if mode == 'background' and account.get('mail_code_url'):
+                options['timeout_seconds'] = 380
             if self.proxy_url:
                 options['proxy_url'] = self.proxy_url
             for attempt in range(1, max_attempts + 1):
@@ -264,7 +278,11 @@ class BatchManager:
             email = account.get('email', '') if account else ''
             # Decryption failures may contain opaque bytes; never expose exception text before secrets are known.
             message = safe_message(exc, sensitive) if account else '无法读取账号凭据，请检查本机加密存储'
-            message += diagnostic_hint(getattr(exc, 'diagnostic', None))
+            diag = getattr(exc, 'diagnostic', None)
+            if code == 'invalid_password':
+                diag = dict(diag) if isinstance(diag, dict) else {}
+                diag['password_rejected'] = True
+            message += diagnostic_hint(diag)
             if attempt == 2 and not cancel.is_set() and code != 'cancelled':
                 message = '已自动复核两次，仍未完成：' + message
             known_manual = code if code in MANUAL_CODES else last_manual

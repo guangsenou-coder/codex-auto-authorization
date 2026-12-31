@@ -1,8 +1,19 @@
 {
   "service": "codex-batch-authorizer",
-  "version": "3.6.3-verification-state-ux",
+  "version": "3.6.13-password-submit-guard",
   "required_capabilities": [
     "four_field_import_v1",
-    "mailbox_icmail_v1"
+    "mailbox_icmail_v1",
+    "mailbox_antsgo_v1",
+    "mail_multi_round_poll_v1",
+    "manual_multi_window_v1",
+    "mailbox_icmail_inbox_v1",
+    "mailbox_wdmail_v1",
+    "mail_flag_bool_v1",
+    "mail_universal_browser_v1",
+    "smart_import_v1",
+    "serialized_browser_spawn_v1",
+    "reimport_force_auth_v1",
+    "clean_status_ui_v1"
   ]
 }

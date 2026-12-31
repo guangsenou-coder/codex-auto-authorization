@@ -62,4 +62,8 @@ Microsoft 许可文本的 UTF-8 副本由官方页面链接的 DOCX 可见正文
 
 ## 界面字体
 
-`static/cloudlight-inter.woff2` 为现有 Inter 字体资源，随附原始 SIL Open Font License 1.1：`static/cloudlight-inter-LICENSE.txt`。中文字体使用系统已有字体回退，不分发系统字体。
+`static/cloudlight-inter.woff2` 为现有 Inter 字体资源，随附原始 SIL Open Font License 1.1：`static/cloudlight-inter-LICENSE.txt`。清晰玻璃版还包含 MiSans 中文字形文件（static/seaglass-29feb205/ 下的 han-1.woff2、han-2.woff2 和 han-3.woff2）。随附 [MiSans 原始许可](./third_party/MiSans-LICENSE.pdf)。
+
+## 视觉资源
+
+本仓库的 MIT 许可适用于项目代码。字体、第三方素材和依赖各自保留原有许可与权利归属。界面示意图使用虚构数据。
