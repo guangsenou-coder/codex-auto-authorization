@@ -1,17 +1,47 @@
-# Codex账号全自动授权
+# Codex 账号工作台
 
-<!-- workbench-full-source -->
-## 清晰玻璃版 · 完整源码
+Windows 本地工作台。左侧按状态找账号，中间查看列表和详情，右侧选择导出范围。新版默认使用浅天蓝的 **晴湾**，也可以在「外观」中切换到动态玻璃。
 
-最新完整程序、网页界面和本地资源已合并到默认分支。
+[**下载源码**](https://github.com/guangsenou-coder/codex-auto-authorization/archive/refs/heads/main.zip)　·　[从源码运行](#从源码运行)　·　[动效实录](./docs/clear-glass/README.md#交互实录)　·　[窗口图册](./docs/clear-glass/README.md#窗口图册)　·　[更新记录](./CHANGELOG.md)
 
-[下载完整源码 ZIP](https://github.com/guangsenou-coder/codex-auto-authorization/archive/refs/heads/main.zip) · [从源码运行](#从源码运行) · [文件校验清单](./docs/clear-glass/SHA256SUMS.txt)
+[![晴湾工作台全貌。左侧分类与计数，中间显示账号、套餐、状态、最近更新和操作，右侧为导出与管理。](./docs/clear-glass/workbench.png)](./docs/clear-glass/workbench.png)
 
-![清晰玻璃工作台的空列表、导入提示与侧栏](./docs/clear-glass/workbench.png)
+### 这次改了什么
 
-*预览使用虚构数据。下载后请按「从源码运行」准备环境。源码包不含 Windows 便携运行时、个人账号、登录状态、使用记录或本机备份。*
+- **选中更明确。** 滚动列表时，未勾选的行不再变白。真正选中时，勾号、浅蓝行底和左侧标记同时出现。[查看示例](./docs/clear-glass/selection.png)
+- **小窗口看得全。** 常用工具移到内容上方，避免遮挡列表末行。[查看窄窗口](./docs/clear-glass/compact.png)
+- **动静可以选。** 默认静态背景不加载影片。打开「外观」，可选 10 个动态场景和 4 种玻璃材质。[查看设置](./docs/clear-glass/appearance.png)
 
-本次更新已发布到主分支。下方 v3.6.3 的便携版链接仍指向历史版本。
+### 按压与折射
+
+<table>
+<tr>
+<td width="50%"><strong>按住按钮，左右拖动</strong></td>
+<td width="50%"><strong>拖动透镜，观察折射</strong></td>
+</tr>
+<tr>
+<td><a href="./docs/clear-glass/pressure.gif"><img src="./docs/clear-glass/pressure.gif" width="100%" alt="海景模式下，按钮上下边沿在鼠标按住的位置局部内收，松开后复位。"></a></td>
+<td><a href="./docs/clear-glass/refraction.gif"><img src="./docs/clear-glass/refraction.gif" width="100%" alt="晴湾外观预览中的圆形透镜沿蓝线滑动，经过镜缘的线条随之弯曲。"></a></td>
+</tr>
+<tr>
+<td>凹陷跟随接触位置，按钮文字保持原位，松开后边缘回稳。</td>
+<td>移动透镜时只有镜内的线条改变方向，原来的位置不再留下白圈。</td>
+</tr>
+</table>
+
+[查看分类滑动和动态海面](./docs/clear-glass/README.md#交互实录)　·　[下载 1080p / 60 fps 无声实录](https://raw.githubusercontent.com/guangsenou-coder/codex-auto-authorization/main/docs/clear-glass/tour.mp4)
+
+### 常用窗口
+
+| [导入预览](./docs/clear-glass/import.png) | [账号详情](./docs/clear-glass/detail.png) | [外观设置](./docs/clear-glass/appearance.png) |
+| :---: | :---: | :---: |
+| [![导入账号窗口](./docs/clear-glass/import.png)](./docs/clear-glass/import.png) | [![账号详情窗口](./docs/clear-glass/detail.png)](./docs/clear-glass/detail.png) | [![外观设置窗口](./docs/clear-glass/appearance.png)](./docs/clear-glass/appearance.png) |
+
+[账号验证](./docs/clear-glass/verification.png)　·　[资料修改](./docs/clear-glass/edit.png)　·　[处理设置](./docs/clear-glass/panel.png)　·　[操作确认](./docs/clear-glass/confirmation.png)　·　[使用帮助](./docs/clear-glass/help.png)
+
+> 图片与动图来自离线演示，使用虚构数据。最新界面在 **main** 分支，源码 ZIP 不含 Windows 便携运行环境。[校验清单](./docs/clear-glass/SHA256SUMS.txt)覆盖程序和随附资源，旧版便携包见历史发布。
+
+## 项目说明
 
 **Codex 批量授权 / OAuth 登录 / 2FA·TOTP / 邮箱验证码 / ChatGPT 网页版检查 / Windows 本地账号工作台。**
 
@@ -23,7 +53,7 @@
 
 **English:** A Windows-local Codex OAuth batch authorization and ChatGPT website sign-in diagnostic workbench. It supports import previews, password/TOTP-first sign-in, supported email-OTP fallback, automatic concurrency up to 20 workers, independent website checks, and eligible-result exports for Cockpit, CPA and sub2api. Official interactive challenges remain user-completed.
 
-[下载 Windows 便携版](https://github.com/guangsenou-coder/codex-auto-authorization/releases) · [完整功能清单](docs/功能清单.md) · [使用与常见问题](docs/使用与常见问题.md) · [安全与隐私](SECURITY.md) · [更新记录](CHANGELOG.md)
+[历史 Windows 便携版](https://github.com/guangsenou-coder/codex-auto-authorization/releases) · [完整功能清单](docs/功能清单.md) · [使用与常见问题](docs/使用与常见问题.md) · [安全与隐私](SECURITY.md) · [更新记录](CHANGELOG.md)
 
 ## 历史版本 · v3.6.3
 
